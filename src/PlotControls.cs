@@ -1,0 +1,844 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.Windows.Forms;
+
+namespace RobotTraceViewer
+{
+    internal static class Palette
+    {
+        public static readonly Color Background = Color.FromArgb(16, 22, 30);
+        public static readonly Color Surface = Color.FromArgb(23, 32, 43);
+        public static readonly Color Inset = Color.FromArgb(12, 19, 27);
+        public static readonly Color Grid = Color.FromArgb(49, 64, 81);
+        public static readonly Color Text = Color.FromArgb(232, 239, 247);
+        public static readonly Color Muted = Color.FromArgb(165, 184, 203);
+        public static readonly Color Cyan = Color.FromArgb(78, 221, 224);
+        public static readonly Color Orange = Color.FromArgb(255, 178, 103);
+        public static readonly Color Cursor = Color.FromArgb(255, 113, 155);
+
+        public static string Number(double n)
+        {
+            return n.ToString("G5", CultureInfo.InvariantCulture);
+        }
+    }
+
+    internal abstract class CachedPlot : Control
+    {
+        private Bitmap underlay;
+        private bool underlayDirty = true;
+        protected int Index = -1;
+
+        protected CachedPlot()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+            BackColor = Palette.Surface;
+            ForeColor = Palette.Text;
+            TabStop = false;
+        }
+
+        public void SetIndex(int index) { Index = index; Invalidate(); }
+
+        public void Redraw()
+        {
+            underlayDirty = true;
+            Invalidate();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            if (underlay != null) { underlay.Dispose(); underlay = null; }
+            base.OnSizeChanged(e);
+            Redraw();
+        }
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Redraw(); }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && underlay != null) underlay.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 2 || Height < 2) return;
+            if (underlay == null)
+            {
+                underlay = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                underlayDirty = true;
+            }
+            if (underlayDirty)
+            {
+                using (var g = Graphics.FromImage(underlay))
+                {
+                    g.Clear(BackColor);
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    DrawBackground(g);
+                }
+                underlayDirty = false;
+            }
+            e.Graphics.DrawImageUnscaled(underlay, 0, 0);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            DrawSelection(e.Graphics);
+        }
+
+        protected void TextAt(Graphics g, string text, Color color, float x, float y)
+        {
+            using (var brush = new SolidBrush(color)) g.DrawString(text, Font, brush, x, y);
+        }
+
+        protected abstract void DrawBackground(Graphics g);
+        protected abstract void DrawSelection(Graphics g);
+    }
+
+    internal sealed class CoursePlot : CachedPlot
+    {
+        private Course course;
+        private double[] shortcutX, shortcutY;
+        private double[][] flags;
+        private bool reverse;
+        private float left, bottom;
+        private double minX, minY, scale;
+        private static readonly Color[] FlagColors = {Color.Salmon, Color.LightGreen, Color.CornflowerBlue};
+        private static readonly Color[] SpeedColors = MakeColors();
+        public event Action<int> RowSelected;
+        public event Action<int> RowStepped;
+        public event Action Expanded;
+
+        public void SetData(Course data, double[] sx, double[] sy, double[][] markers, bool flip)
+        {
+            course = data; shortcutX = sx; shortcutY = sy; flags = markers; reverse = flip;
+            Redraw();
+        }
+
+        public void SetFlag(int index, double[] values)
+        {
+            if (flags == null) flags = new double[3][];
+            flags[index] = values;
+            Redraw();
+        }
+
+        private static Color[] MakeColors()
+        {
+            var colors = new Color[96];
+            for (int i = 0; i < colors.Length; i++)
+            {
+                double t = (double)i / (colors.Length - 1);
+                colors[i] = Color.FromArgb(
+                    (int)(t < 0.5 ? 66 + 20 * t : 76 + 358 * (t - 0.5)),
+                    (int)(t < 0.5 ? 122 + 212 * t : 228 - 38 * (t - 0.5)),
+                    (int)(t < 0.5 ? 242 - 156 * t : 164 - 194 * (t - 0.5)));
+            }
+            return colors;
+        }
+
+        private double X(int i) { return reverse ? -course.X[i] : course.X[i]; }
+        private PointF PointAt(double x, double y)
+        {
+            return new PointF(left + (float)((x - minX) * scale), bottom - (float)((y - minY) * scale));
+        }
+
+        protected override void DrawBackground(Graphics g)
+        {
+            if (course == null || Width < 160 || Height < 130)
+            {
+                TextAt(g, "ログを選ぶと走行軌跡を表示します", Palette.Muted, 16, 16);
+                scale = 0;
+                return;
+            }
+            double maxX = minX = X(0), maxY = minY = course.Y[0];
+            double maxSpeed = course.Speed[0], minSpeed = maxSpeed;
+            for (int i = 1; i < course.X.Length; i++)
+            {
+                double x = X(i), y = course.Y[i], speed = course.Speed[i];
+                minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                maxSpeed = Math.Max(maxSpeed, speed); minSpeed = Math.Min(minSpeed, speed);
+            }
+            double dx = Math.Max(200, maxX - minX + 200), dy = Math.Max(200, maxY - minY + 200);
+            minX = minX / 2 + maxX / 2 - dx / 2;
+            minY = minY / 2 + maxY / 2 - dy / 2;
+            var plot = new Rectangle(45, 12, Width - 64, Height - 63);
+            scale = Math.Min(plot.Width / dx, plot.Height / dy);
+            if (!(scale > 0)) return;
+            left = plot.Left + (plot.Width - (float)(dx * scale)) / 2;
+            bottom = plot.Bottom - (plot.Height - (float)(dy * scale)) / 2;
+            Grid(g, plot);
+
+            using (var pen = new Pen(Palette.Cyan, 1.7f))
+            {
+                PointF prior = PointAt(X(0), course.Y[0]);
+                if (course.X.Length <= 15000) g.SmoothingMode = SmoothingMode.AntiAlias;
+                for (int i = 1; i < course.X.Length; i++)
+                {
+                    PointF next = PointAt(X(i), course.Y[i]);
+                    double ratio = maxSpeed == minSpeed ? 0.5 : (course.Speed[i] - minSpeed) / (maxSpeed - minSpeed);
+                    int c = Course.Finite(ratio) ? (int)(ratio * (SpeedColors.Length - 1)) : 0;
+                    pen.Color = SpeedColors[Math.Max(0, Math.Min(SpeedColors.Length - 1, c))];
+                    g.DrawLine(pen, prior, next);
+                    prior = next;
+                }
+                if (shortcutX != null)
+                {
+                    pen.Color = Color.FromArgb(175, 202, 225); pen.DashStyle = DashStyle.Dash; pen.Width = 1;
+                    prior = PointAt(reverse ? -shortcutX[0] : shortcutX[0], shortcutY[0]);
+                    for (int i = 1; i < shortcutX.Length; i++)
+                    {
+                        PointF point = PointAt(reverse ? -shortcutX[i] : shortcutX[i], shortcutY[i]);
+                        g.DrawLine(pen, prior, point);
+                        prior = point;
+                    }
+                }
+            }
+            if (flags != null)
+                for (int f = 0; f < flags.Length; f++)
+                {
+                    if (flags[f] == null) continue;
+                    using (var brush = new SolidBrush(FlagColors[f]))
+                        for (int i = 0; i < flags[f].Length; i++)
+                            if (flags[f][i] > 0)
+                            {
+                                var point = PointAt(X(i), course.Y[i]);
+                                g.FillEllipse(brush, point.X - 3, point.Y - 3, 6, 6);
+                            }
+                }
+            var start = PointAt(X(0), course.Y[0]);
+            using (var brush = new SolidBrush(Palette.Text)) g.FillRectangle(brush, start.X - 2, start.Y - 2, 4, 4);
+
+            int legendY = Height - 25, legendX = 12, axisLabelX = Width - 57;
+            string speedLabel = Palette.Number(minSpeed) + " ～ " + Palette.Number(maxSpeed) + " mm/s";
+            int labelWidth = (int)Math.Ceiling(g.MeasureString(speedLabel, Font).Width);
+            int available = axisLabelX - legendX - labelWidth - 15;
+            int legendWidth = Math.Min(150, Math.Min(Width / 3, Math.Max(1, available)));
+            using (var brush = new SolidBrush(SpeedColors[0]))
+                for (int i = 0; i < legendWidth; i++)
+                {
+                    brush.Color = SpeedColors[i * (SpeedColors.Length - 1) / Math.Max(1, legendWidth - 1)];
+                    g.FillRectangle(brush, legendX + i, legendY + 4, 1, 9);
+                }
+            TextAt(g, speedLabel, Palette.Muted, legendX + legendWidth + 7, legendY);
+            TextAt(g, "X [mm]", Palette.Muted, axisLabelX, legendY);
+        }
+
+        private void Grid(Graphics g, Rectangle plot)
+        {
+            double xmin = minX + (plot.Left - left) / scale;
+            double xmax = minX + (plot.Right - left) / scale;
+            double ymin = minY + (bottom - plot.Bottom) / scale;
+            double ymax = minY + (bottom - plot.Top) / scale;
+            double rough = 70 / scale;
+            double step = Math.Pow(10, Math.Floor(Math.Log10(rough)));
+            if (!(step > 0) || !Course.Finite(step)) return;
+            double relative = rough / step;
+            step *= relative <= 2 ? 2 : relative <= 5 ? 5 : 10;
+            using (var pen = new Pen(Palette.Grid))
+            {
+                double value = Math.Ceiling(xmin / step) * step;
+                for (int i = 0; i < 100 && value <= xmax; i++, value += step)
+                {
+                    float x = PointAt(value, minY).X;
+                    g.DrawLine(pen, x, plot.Top, x, plot.Bottom);
+                    TextAt(g, Palette.Number(value), Palette.Muted, x - 10, plot.Bottom + 3);
+                }
+                value = Math.Ceiling(ymin / step) * step;
+                for (int i = 0; i < 100 && value <= ymax; i++, value += step)
+                {
+                    float y = PointAt(minX, value).Y;
+                    g.DrawLine(pen, plot.Left, y, plot.Right, y);
+                    TextAt(g, Palette.Number(value), Palette.Muted, 1, y - Font.Height * 0.54f);
+                }
+                g.DrawRectangle(pen, plot);
+            }
+            TextAt(g, "Y [mm]", Palette.Muted, 1, 1);
+        }
+
+        protected override void DrawSelection(Graphics g)
+        {
+            if (course == null || Index < 0 || Index >= course.Time.Length || !(scale > 0)) return;
+            var p = PointAt(X(Index), course.Y[Index]);
+            using (var brush = new SolidBrush(Palette.Cursor)) g.FillEllipse(brush, p.X - 5, p.Y - 5, 10, 10);
+            using (var pen = new Pen(Palette.Text)) g.DrawEllipse(pen, p.X - 5, p.Y - 5, 10, 10);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (course == null || !(scale > 0) || e.Button != MouseButtons.Left || RowSelected == null) return;
+            double x = minX + (e.X - left) / scale, y = minY + (bottom - e.Y) / scale;
+            int best = 0;
+            double distance = double.PositiveInfinity;
+            for (int i = 0; i < course.X.Length; i++)
+            {
+                double dx = X(i) - x, dy = course.Y[i] - y;
+                double d = dx * dx + dy * dy;
+                if (d < distance) { distance = d; best = i; }
+            }
+            RowSelected(best);
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left && Expanded != null) Expanded();
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (RowStepped != null) RowStepped(-3 * Math.Sign(e.Delta));
+        }
+    }
+
+    internal sealed class TimePlot : CachedPlot
+    {
+        private double[] time, first, second;
+        private string leftName, rightName;
+        private int from, to;
+        private double windowStart, windowEnd;
+        private bool match, dual, summary;
+        private Range fullLeft, fullRight;
+        private bool panning, verticalPinned;
+        private Point panOrigin;
+        private double panWindowStart, panSpan, panLeft, panRight, manualLeft, manualRight;
+        public event Action<int> RowSelected;
+        public event Action<int> RowStepped;
+        public event Action<int, int> Zoomed;
+        public event Action PanStarted;
+        public event Action<double> PanRequested;
+
+        private Rectangle Plot
+        {
+            get
+            {
+                int top = dual ? 22 : 7;
+                int verticalPadding = dual ? (summary ? 47 : 44) : 27;
+                return new Rectangle(52, top, Math.Max(1, Width - (dual ? 105 : 64)), Math.Max(1, Height - verticalPadding));
+            }
+        }
+
+        public void SetData(double[] time, double[] first, string name, double[] second, string other, bool match, bool dual, bool summary)
+        {
+            EndPan();
+            verticalPinned = false;
+            this.time = time; this.first = first; this.second = second;
+            leftName = name; rightName = other; this.match = match; this.dual = dual; this.summary = summary;
+            fullLeft = SeriesBounds(first);
+            fullRight = SeriesBounds(second);
+            if (match && first != null && second != null)
+                fullLeft = fullRight = new Range(Math.Min(fullLeft.Min, fullRight.Min), Math.Max(fullLeft.Max, fullRight.Max));
+            Redraw();
+        }
+        public void SetRange(int start, int end)
+        {
+            EndPan();
+            if (time != null)
+            {
+                if (start == 0 && end == time.Length - 1) verticalPinned = false;
+                SetWindow(time[start], time[end]);
+            }
+            else { from = to = 0; Redraw(); }
+        }
+
+        public void SetWindow(double start, double end)
+        {
+            windowStart = start;
+            windowEnd = end;
+            int left = Array.BinarySearch(time, start), right = Array.BinarySearch(time, end);
+            from = left >= 0 ? left : Math.Max(0, ~left - 1);
+            to = right >= 0 ? right : Math.Min(time.Length - 1, ~right);
+            Redraw();
+        }
+
+        protected override void DrawBackground(Graphics g)
+        {
+            if (time == null || from < 0 || to >= time.Length || from >= to || Width < 130 || Height < 47) return;
+            var plot = Plot;
+            Range a, b;
+            GetDisplayRanges(out a, out b);
+            using (var pen = new Pen(Palette.Grid))
+            {
+                int divisions = plot.Height >= 2 * Font.Height + 4 ? 2 : 1;
+                for (int i = 0; i <= divisions; i++)
+                {
+                    double fraction = (double)i / divisions;
+                    float y = plot.Top + (float)(plot.Height * fraction);
+                    g.DrawLine(pen, plot.Left, y, plot.Right, y);
+                    if (first != null) TextAt(g, Palette.Number(a.At(1 - fraction)), Palette.Muted, 1, y - Font.Height / 2f);
+                    if (second != null) TextAt(g, Palette.Number(b.At(1 - fraction)), Palette.Orange, plot.Right + 3, y - Font.Height / 2f);
+                }
+                double rough = (windowEnd - windowStart) / 5;
+                double step = Math.Pow(10, Math.Floor(Math.Log10(rough)));
+                if (step > 0)
+                {
+                    double multiple = rough / step;
+                    step *= multiple <= 2 ? 2 : multiple <= 5 ? 5 : 10;
+                    double tick = Math.Ceiling(windowStart / step) * step;
+                    for (int i = 0; i < 10 && tick <= windowEnd; i++, tick += step)
+                    {
+                        float x = TimePixel(plot, tick);
+                        g.DrawLine(pen, x, plot.Top, x, plot.Bottom);
+                        string label = Palette.Number(tick) + " s";
+                        float textX = Math.Min(Width - g.MeasureString(label, Font).Width - 2, x - 10);
+                        TextAt(g, label, Palette.Muted, textX, plot.Bottom + 3);
+                    }
+                }
+                g.DrawRectangle(pen, plot);
+            }
+            if (dual) TextAt(g, (leftName ?? "") + (first == null && second == null ? "  —" : ""), Palette.Cyan, plot.Left, 2);
+            if (second != null)
+            {
+                float x = Math.Max(plot.Left, plot.Right - g.MeasureString(rightName, Font).Width);
+                TextAt(g, rightName, Palette.Orange, x, 2);
+            }
+            GraphicsState state = g.Save();
+            g.SetClip(plot);
+            DrawSeries(g, plot, first, a, Palette.Cyan);
+            DrawSeries(g, plot, second, b, Palette.Orange);
+            g.Restore(state);
+        }
+
+        private void GetDisplayRanges(out Range left, out Range right)
+        {
+            left = fullLeft;
+            right = fullRight;
+            double span = windowEnd - windowStart;
+            // Use the same fractional span on X and Y so the full-view shape is preserved.
+            double ratio = span / (time[time.Length - 1] - time[0]);
+            if (!(ratio > 0 && ratio < 1)) return;
+            if (verticalPinned)
+            {
+                if (first != null) left = fullLeft.ZoomedAt(ratio, manualLeft);
+                if (second != null) right = match && first != null ? left : fullRight.ZoomedAt(ratio, manualRight);
+                return;
+            }
+            double center = windowStart + span * 0.5;
+            int index = Array.BinarySearch(time, from, to - from + 1, center);
+            if (first != null) left = fullLeft.Zoomed(ratio, CenterValue(first, index, center));
+            if (second != null)
+                right = match && first != null ? left : fullRight.Zoomed(ratio, CenterValue(second, index, center));
+        }
+
+        public void PinVerticalRange()
+        {
+            if (verticalPinned || time == null || from >= to) return;
+            GetVerticalCenters(out manualLeft, out manualRight);
+            verticalPinned = true;
+        }
+
+        private void GetVerticalCenters(out double leftCenter, out double rightCenter)
+        {
+            Range left, right;
+            GetDisplayRanges(out left, out right);
+            leftCenter = fullLeft.Fraction(left.At(0.5));
+            rightCenter = fullRight.Fraction(right.At(0.5));
+        }
+
+        private double CenterValue(double[] values, int index, double center)
+        {
+            return index >= 0 ? values[index] : Interpolate(values, ~index - 1, center);
+        }
+
+        private void DrawSeries(Graphics g, Rectangle box, double[] values, Range range, Color color)
+        {
+            if (values == null) return;
+            using (var pen = new Pen(color, 1.25f))
+            {
+                int next = from;
+                float previousX = 0;
+                double previousY = 0;
+                bool hasPrevious = false;
+                // Aggregate each screen column into a min/max span so narrow peaks survive.
+                while (next <= to)
+                {
+                    int x = Pixel(box, next);
+                    double head = VisibleValue(values, next), tail = head, low = head, high = head;
+                    next++;
+                    while (next <= to && Pixel(box, next) == x)
+                    {
+                        tail = VisibleValue(values, next++);
+                        low = Math.Min(low, tail); high = Math.Max(high, tail);
+                    }
+                    if (hasPrevious) DrawClippedLine(g, pen, box, previousX, previousY, x, range.Pixel(box, head));
+                    if (low != high) DrawClippedLine(g, pen, box, x, range.Pixel(box, low), x, range.Pixel(box, high));
+                    previousX = x; previousY = range.Pixel(box, tail);
+                    hasPrevious = true;
+                }
+            }
+        }
+
+        private static void DrawClippedLine(Graphics g, Pen pen, Rectangle box, float x0, double y0, float x1, double y1)
+        {
+            double top = box.Top, bottom = box.Bottom - 1;
+            if ((y0 < top && y1 < top) || (y0 > bottom && y1 > bottom)) return;
+            if (y0 < top || y0 > bottom)
+            {
+                double edge = y0 < top ? top : bottom;
+                x0 += (float)((x1 - x0) * ((edge - y0) / (y1 - y0)));
+                y0 = edge;
+            }
+            if (y1 < top || y1 > bottom)
+            {
+                double edge = y1 < top ? top : bottom;
+                x1 += (float)((x0 - x1) * ((edge - y1) / (y0 - y1)));
+                y1 = edge;
+            }
+            g.DrawLine(pen, x0, (float)y0, x1, (float)y1);
+        }
+
+        private int Pixel(Rectangle box, int index)
+        {
+            return (int)TimePixel(box, Math.Max(windowStart, Math.Min(windowEnd, time[index])));
+        }
+
+        private float TimePixel(Rectangle box, double timestamp)
+        {
+            return box.Left + (float)((timestamp - windowStart) / (windowEnd - windowStart) * (box.Width - 1));
+        }
+
+        private double VisibleValue(double[] values, int index)
+        {
+            if (index == from && time[index] < windowStart) return Interpolate(values, from, windowStart);
+            if (index == to && time[index] > windowEnd) return Interpolate(values, to - 1, windowEnd);
+            return values[index];
+        }
+
+        private double Interpolate(double[] values, int left, double timestamp)
+        {
+            double fraction = (timestamp - time[left]) / (time[left + 1] - time[left]);
+            return values[left] * (1 - fraction) + values[left + 1] * fraction;
+        }
+
+        private static Range SeriesBounds(double[] values)
+        {
+            if (values == null || values.Length == 0) return new Range(-1, 1);
+            double min = values[0], max = min;
+            for (int i = 1; i < values.Length; i++)
+            {
+                double value = values[i];
+                min = Math.Min(min, value); max = Math.Max(max, value);
+            }
+            double pad = Math.Max(1e-9, Math.Max(Math.Abs(min), Math.Abs(max)) * 0.001);
+            return new Range(Math.Max(-double.MaxValue, min - pad), Math.Min(double.MaxValue, max + pad));
+        }
+
+        private struct Range
+        {
+            public readonly double Min, Max;
+            public Range(double min, double max) { Min = min; Max = max; }
+            public double At(double fraction) { return Min * (1 - fraction) + Max * fraction; }
+            public Range Zoomed(double ratio, double value)
+            {
+                return ZoomedAt(ratio, Fraction(value));
+            }
+            public Range ZoomedAt(double ratio, double position)
+            {
+                double half = ratio * 0.5;
+                double center = Math.Max(half, Math.Min(1 - half, position));
+                double min = At(center - half), max = At(center + half);
+                return min < max ? new Range(min, max) : this;
+            }
+            public double Fraction(double value)
+            {
+                double width = Max - Min;
+                return Course.Finite(width) ? (value - Min) / width
+                    : (value * 0.5 - Min * 0.5) / (Max * 0.5 - Min * 0.5);
+            }
+            public double Pixel(Rectangle box, double value)
+            {
+                double fraction = Math.Max(-1e12, Math.Min(1e12, Fraction(value)));
+                return box.Bottom - 1 - fraction * Math.Max(0, box.Height - 1);
+            }
+        }
+
+        protected override void DrawSelection(Graphics g)
+        {
+            if (time == null || from >= to || Index < from || Index > to || Width < 130 || Height < 47
+                || time[Index] < windowStart || time[Index] > windowEnd) return;
+            var box = Plot;
+            float x = TimePixel(box, time[Index]);
+            using (var pen = new Pen(Palette.Cursor))
+                g.DrawLine(pen, x, box.Top, x, box.Bottom);
+        }
+
+        private int SelectX(int x)
+        {
+            var box = Plot;
+            double fraction = Math.Max(0, Math.Min(1, (double)(x - box.Left) / Math.Max(1, box.Width - 1)));
+            return Course.NearestTime(time, windowStart + (windowEnd - windowStart) * fraction);
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (time == null || from >= to) return;
+            if (e.Button == MouseButtons.Middle)
+            {
+                double span = windowEnd - windowStart;
+                if (!Plot.Contains(e.Location) || span >= time[time.Length - 1] - time[0]) return;
+                if (PanStarted != null) PanStarted();
+                panOrigin = e.Location;
+                panWindowStart = windowStart;
+                panSpan = span;
+                GetVerticalCenters(out panLeft, out panRight);
+                panning = true;
+                Cursor = Cursors.SizeAll;
+                Capture = true;
+                return;
+            }
+            if (e.Button == MouseButtons.Right && Zoomed != null) Zoomed(-1, 0);
+            else if (e.Button == MouseButtons.Left && Plot.Contains(e.Location) && RowSelected != null)
+                RowSelected(SelectX(e.X));
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (panning)
+            {
+                if ((e.Button & MouseButtons.Middle) == 0) { EndPan(); return; }
+                var plot = Plot;
+                double dx = (e.X - panOrigin.X) / (double)Math.Max(1, plot.Width - 1);
+                double dy = (e.Y - panOrigin.Y) / (double)Math.Max(1, plot.Height - 1);
+                double ratio = panSpan / (time[time.Length - 1] - time[0]);
+                double half = ratio * 0.5;
+                manualLeft = Math.Max(half, Math.Min(1 - half, panLeft + dy * ratio));
+                manualRight = Math.Max(half, Math.Min(1 - half, panRight + dy * ratio));
+                verticalPinned = true;
+                if (PanRequested != null) PanRequested(panWindowStart - dx * panSpan);
+                Redraw();
+                return;
+            }
+            if (time != null && from < to && e.Button == MouseButtons.Left && Plot.Contains(e.Location) && RowSelected != null)
+                RowSelected(SelectX(e.X));
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Middle) EndPan();
+        }
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture) EndPan();
+        }
+        private void EndPan()
+        {
+            if (!panning) return;
+            panning = false;
+            Cursor = Cursors.Default;
+            if (Capture) Capture = false;
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (panning || time == null || from >= to) return;
+            if ((ModifierKeys & Keys.Control) != 0 && Zoomed != null) Zoomed(SelectX(e.X), Math.Sign(e.Delta));
+            else if (RowStepped != null) RowStepped(-3 * Math.Sign(e.Delta));
+        }
+    }
+
+    internal sealed class SeekBar : Control
+    {
+        private const int PageStep = 5;
+        private readonly Timer pageTimer = new Timer();
+        private int maximum, value, dragOffset, pageDirection, wheelRemainder;
+        private bool dragging;
+
+        public event Action<int> RowSelected;
+
+        public SeekBar()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            BackColor = Palette.Background;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.Slider;
+            pageTimer.Tick += (s, e) => {
+                if (Math.Sign(PointToClient(MousePosition).X - ThumbX) == pageDirection)
+                    SelectValue(value + pageDirection * PageStep);
+                pageTimer.Interval = 70;
+            };
+        }
+
+        private int ThumbWidth { get { return Math.Max(8, Font.Height / 2); } }
+        private int TrackLeft { get { return ThumbWidth / 2 + 4; } }
+        private int TrackWidth { get { return Math.Max(1, Width - 2 * TrackLeft); } }
+        private int ThumbX { get { return TrackLeft + (maximum == 0 ? 0 : (int)Math.Round(TrackWidth * (double)value / maximum)); } }
+
+        public void SetPosition(int lastRow, int row)
+        {
+            row = Math.Max(0, Math.Min(lastRow, row));
+            if (maximum == lastRow && value == row) return;
+            maximum = lastRow;
+            value = row;
+            Invalidate();
+            if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+        }
+
+        public void MoveTo(int row) { SetPosition(maximum, row); }
+
+        private void SelectValue(int row)
+        {
+            row = Math.Max(0, Math.Min(maximum, row));
+            if (Enabled && row != value && RowSelected != null) RowSelected(row);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int centerY = Height / 2;
+            int thumbHeight = Math.Max(12, Font.Height - 3);
+            using (var rail = new SolidBrush(Palette.Grid))
+            using (var thumb = new SolidBrush(Enabled ? Palette.Cyan : Palette.Grid))
+            {
+                e.Graphics.FillRectangle(rail, TrackLeft, centerY - 2, TrackWidth, 4);
+                e.Graphics.FillRectangle(thumb, ThumbX - ThumbWidth / 2, centerY - thumbHeight / 2, ThumbWidth, thumbHeight);
+            }
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -2, -2), Palette.Muted, BackColor);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            Focus();
+            Capture = true;
+            dragOffset = e.X - ThumbX;
+            dragging = Math.Abs(dragOffset) <= ThumbWidth / 2 + 2;
+            if (dragging) return;
+            pageDirection = Math.Sign(dragOffset);
+            SelectValue(value + pageDirection * PageStep);
+            pageTimer.Interval = 400;
+            pageTimer.Start();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!dragging || !Capture) return;
+            double fraction = (double)(e.X - dragOffset - TrackLeft) / TrackWidth;
+            SelectValue((int)Math.Round(Math.Max(0, Math.Min(1, fraction)) * maximum));
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left) Capture = false;
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (Capture) return;
+            dragging = false;
+            pageTimer.Stop();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            wheelRemainder += e.Delta;
+            int steps = wheelRemainder / SystemInformation.MouseWheelScrollDelta;
+            wheelRemainder %= SystemInformation.MouseWheelScrollDelta;
+            SelectValue(value + steps);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            switch (keyData)
+            {
+                case Keys.Left: case Keys.Right: case Keys.Up: case Keys.Down:
+                case Keys.PageUp: case Keys.PageDown: case Keys.Home: case Keys.End:
+                    return true;
+                default: return base.IsInputKey(keyData);
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.Handled || e.Modifiers != Keys.None) return;
+            switch (e.KeyCode)
+            {
+                case Keys.Left: case Keys.Up: SelectValue(value - 1); break;
+                case Keys.Right: case Keys.Down: SelectValue(value + 1); break;
+                case Keys.PageUp: SelectValue(value - PageStep); break;
+                case Keys.PageDown: SelectValue(value + PageStep); break;
+                case Keys.Home: SelectValue(0); break;
+                case Keys.End: SelectValue(maximum); break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+
+        protected override AccessibleObject CreateAccessibilityInstance() { return new SeekAccessibleObject(this); }
+
+        private sealed class SeekAccessibleObject : ControlAccessibleObject
+        {
+            private readonly SeekBar owner;
+            public SeekAccessibleObject(SeekBar owner) : base(owner) { this.owner = owner; }
+            public override string Value
+            {
+                get { return owner.Enabled ? (owner.value + 1).ToString(CultureInfo.InvariantCulture) : ""; }
+                set
+                {
+                    int row;
+                    if (int.TryParse(value, out row) && row > 0) owner.SelectValue(row - 1);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) pageTimer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class SensorView : Control
+    {
+        private double[][] values;
+        private Course course;
+        private int selected;
+
+        public SensorView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+            BackColor = Palette.Surface;
+        }
+        public void SetData(LogData log, Course course)
+        {
+            this.course = course;
+            values = new double[10][];
+            for (int i = 0; i < 10; i++) values[i] = log == null ? null : log.Column("lSensorCari" + i);
+            Invalidate();
+        }
+        public void SelectRow(int row) { selected = row; Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            using (var label = new SolidBrush(Palette.Muted))
+            using (var color = new SolidBrush(Color.Gray))
+            using (var cursor = new Pen(Palette.Cursor, 1.3f))
+            {
+                g.DrawString("ラインセンサー  0: 黒 / 4096: 白", Font, label, 10, 3);
+                if (Width < 150 || Height < 82 || values == null || course == null) return;
+                int x0 = 95, cell = (Width - x0 - 12) / 10, rowHeight = Math.Max(9, (Height - 43) / 5);
+                for (int k = 0; k < 10; k++) g.DrawString(k.ToString(), Font, label, x0 + k * cell + cell / 2 - 4, 21);
+                for (int i = 0; i < 5; i++)
+                {
+                    int row = selected + 2 - i, y = 39 + rowHeight * i;
+                    bool valid = row >= 0 && row < course.Time.Length;
+                    g.DrawString(valid ? course.Time[row].ToString("0.000", CultureInfo.InvariantCulture) + " s" : "—",
+                        Font, label, 10, y - 2);
+                    for (int j = 0; j < 10; j++)
+                    {
+                        int gray = valid && values[j] != null
+                            ? (int)(Math.Max(0, Math.Min(4096, values[j][row])) * (255.0 / 4096)) : 93;
+                        color.Color = Color.FromArgb(gray, gray, gray);
+                        g.FillRectangle(color, x0 + cell * j, y, cell - 1, rowHeight - 1);
+                    }
+                    if (i == 2) g.DrawRectangle(cursor, x0 - 1, y - 1, cell * 10, rowHeight);
+                }
+            }
+        }
+    }
+}

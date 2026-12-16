@@ -1,0 +1,275 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace RobotTraceViewer
+{
+    internal sealed class Equation
+    {
+        private delegate double Value(Dictionary<string, double[]> columns, int index);
+        private readonly HashSet<string> names;
+        private readonly Value value;
+        private Equation(Value value, HashSet<string> names) { this.value = value; this.names = names; }
+
+        public static Equation Compile(string expression)
+        {
+            if (string.IsNullOrWhiteSpace(expression) || expression.Length > 512 || expression.IndexOf('\0') >= 0)
+                throw new FormatException("換算式は1～512文字で入力してください。");
+            return new Parser(expression).Parse();
+        }
+
+        public double[] Evaluate(LogData log, double[] unwrappedCntlog)
+        {
+            var columns = new Dictionary<string, double[]>(StringComparer.Ordinal);
+            foreach (string name in names)
+            {
+                var column = name == "cntlog" && unwrappedCntlog != null ? unwrappedCntlog : log.Column(name);
+                if (column == null) throw new FormatException("換算式の列がありません: " + name);
+                columns.Add(name, column);
+            }
+            var result = new double[log.Count];
+            for (int i = 0; i < result.Length; i++)
+            {
+                try { result[i] = value(columns, i); }
+                catch (ArithmeticException)
+                {
+                    throw new FormatException("換算式でゼロ除算または数値範囲超過が発生しました (データ行 " + (i + 1) + ")。");
+                }
+            }
+            return result;
+        }
+
+        private sealed class Parser
+        {
+            private readonly string text;
+            private readonly HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
+            private int position;
+            private int depth;
+            public Parser(string text) { this.text = text; }
+
+            public Equation Parse()
+            {
+                Value parsed = Sum();
+                if (Peek() != '\0') throw Error();
+                return new Equation(parsed, names);
+            }
+
+            private char Peek()
+            {
+                while (position < text.Length && char.IsWhiteSpace(text[position])) position++;
+                return position < text.Length ? text[position] : '\0';
+            }
+
+            private FormatException Error()
+            {
+                return new FormatException("換算式の " + (position + 1) + " 文字目付近を確認してください。");
+            }
+
+            private Value Sum() { return Binary(Product, '+', '-'); }
+            private Value Product() { return Binary(Atom, '*', '/'); }
+
+            private Value Binary(Func<Value> read, char first, char second)
+            {
+                Value value = read();
+                for (char op = Peek(); op == first || op == second; op = Peek())
+                {
+                    position++;
+                    value = Operation(value, read(), op);
+                }
+                return value;
+            }
+
+            private static Value Operation(Value left, Value right, char op)
+            {
+                return (columns, index) => {
+                    double a = left(columns, index), b = right(columns, index), result;
+                    switch (op)
+                    {
+                        case '+': result = a + b; break;
+                        case '-': result = a - b; break;
+                        case '*': result = a * b; break;
+                        default: result = a / b; break;
+                    }
+                    if (!Course.Finite(result)) throw new ArithmeticException();
+                    return result;
+                };
+            }
+
+            private Value Atom()
+            {
+                if (++depth > 32) throw Error();
+                try
+                {
+                    char c = Peek();
+                    if (c == '+' || c == '-')
+                    {
+                        position++;
+                        Value inner = Atom();
+                        return c == '+' ? inner : (Value)((columns, index) => -inner(columns, index));
+                    }
+                    if (c == '(')
+                    {
+                        position++;
+                        Value inner = Sum();
+                        if (Peek() != ')') throw Error();
+                        position++;
+                        return inner;
+                    }
+                    int start = position;
+                    if (IsLetter(c))
+                    {
+                        position++;
+                        while (position < text.Length && (IsLetter(text[position]) || IsDigit(text[position]))) position++;
+                        string name = text.Substring(start, position - start);
+                        names.Add(name);
+                        return (columns, index) => columns[name][index];
+                    }
+                    while (position < text.Length && IsDigit(text[position])) position++;
+                    if (position < text.Length && text[position] == '.')
+                    {
+                        position++;
+                        while (position < text.Length && IsDigit(text[position])) position++;
+                    }
+                    if (position > start && position < text.Length && (text[position] == 'e' || text[position] == 'E'))
+                    {
+                        position++;
+                        if (position < text.Length && (text[position] == '+' || text[position] == '-')) position++;
+                        while (position < text.Length && IsDigit(text[position])) position++;
+                    }
+                    double constant;
+                    if (!double.TryParse(text.Substring(start, position - start), NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out constant) || !Course.Finite(constant)) throw Error();
+                    return (columns, index) => constant;
+                }
+                finally { depth--; }
+            }
+
+            private static bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+            private static bool IsLetter(char c)
+            {
+                return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            }
+        }
+    }
+
+    internal sealed class Course
+    {
+        private const string RecordedAngleColumn = "imuAngle_Z";
+        public readonly double[] Time, Speed, Distance, X, Y;
+        public readonly string TimeEquation, SpeedEquation, AngularSource;
+        public readonly bool UsesRecordedAngle;
+
+        private Course(double[] time, double[] speed, double[] distance, double[] x, double[] y,
+            string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle)
+        {
+            Time = time; Speed = speed; Distance = distance; X = x; Y = y;
+            TimeEquation = timeEquation;
+            SpeedEquation = speedEquation;
+            UsesRecordedAngle = usesRecordedAngle;
+            AngularSource = usesRecordedAngle ? RecordedAngleColumn : gyroEquation;
+        }
+
+        public static bool Finite(double value) { return !double.IsInfinity(value) && !double.IsNaN(value); }
+        public static bool IsAuto(string equation)
+        {
+            return string.IsNullOrWhiteSpace(equation) || string.Equals(equation.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static Course Build(LogData log, string timeEquation, string speedEquation, string gyroEquation,
+            bool diff, bool radians, double gyroScale, double rotationDegrees)
+        {
+            if (IsAuto(timeEquation)) timeEquation = "cntlog / 1000";
+            if (IsAuto(gyroEquation)) gyroEquation = "gyroVal_Z";
+            if (IsAuto(speedEquation))
+            {
+                if (diff) speedEquation = log.Has("encTotalL") && log.Has("encTotalR")
+                    ? "(encTotalL + encTotalR) / 2 / 58.019" : "encTotalN / 58.019";
+                else speedEquation = (log.Has("encCurrentCorr_p") ? "encCurrentCorr_p" : "encCurrentN") + " / 58.019 * 1000";
+            }
+
+            int count = log.Count;
+            var time = Equation.Compile(timeEquation).Evaluate(log, Unwrap(log.Column("cntlog")));
+            for (int i = 0; i < count; i++)
+                if (time[i] < 0 || (i > 0 && (!Finite(time[i] - time[i - 1]) || time[i] <= time[i - 1])))
+                    throw new FormatException("時間が非負の増加列になっていません (データ行 " + (i + 1) + ")。");
+
+            var input = Equation.Compile(speedEquation).Evaluate(log, null);
+            var speed = diff ? new double[count] : input;
+            var distance = diff ? input : new double[count];
+            for (int i = 1; i < count; i++)
+            {
+                double dt = time[i] - time[i - 1];
+                if (diff) speed[i - 1] = (distance[i] - distance[i - 1]) / dt;
+                else distance[i] = distance[i - 1] + (speed[i - 1] * 0.5 + speed[i] * 0.5) * dt;
+            }
+            if (diff) speed[count - 1] = speed[count - 2];
+
+            var angle = log.Column(RecordedAngleColumn);
+            var gyro = angle == null ? Equation.Compile(gyroEquation).Evaluate(log, null) : null;
+            var x = new double[count];
+            var y = new double[count];
+            double radiansPerDegree = Math.PI / 180.0;
+            double rotation = rotationDegrees * radiansPerDegree;
+            double heading = 0, oldHeading = 0, oldDistance = 0, oldVx = 0, oldVy = 0;
+            double gyroFactor = gyroScale * (radians ? 1 : radiansPerDegree);
+            double px = 0, py = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double dt = i == 0 ? 0 : time[i] - time[i - 1];
+                if (angle != null) heading = angle[i] * radiansPerDegree * gyroScale;
+                else if (i > 0) heading += (gyro[i - 1] * 0.5 + gyro[i] * 0.5) * gyroFactor * dt;
+                if (angle != null || diff)
+                {
+                    double step = distance[i] - oldDistance;
+                    double mid = oldHeading * 0.5 + heading * 0.5 + rotation;
+                    px += step * Math.Sin(mid);
+                    py += step * Math.Cos(mid);
+                }
+                else
+                {
+                    double vx = speed[i] * Math.Sin(heading + rotation);
+                    double vy = speed[i] * Math.Cos(heading + rotation);
+                    px += (oldVx * 0.5 + vx * 0.5) * dt;
+                    py += (oldVy * 0.5 + vy * 0.5) * dt;
+                    oldVx = vx;
+                    oldVy = vy;
+                }
+                if (!Finite(px) || !Finite(py) || !Finite(heading) || !Finite(speed[i]) || !Finite(distance[i]))
+                    throw new FormatException("軌跡計算で数値範囲を超えました (データ行 " + (i + 1) + ")。");
+                x[i] = px; y[i] = py;
+                oldHeading = heading; oldDistance = distance[i];
+            }
+            return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null);
+        }
+
+        private static double[] Unwrap(double[] raw)
+        {
+            if (raw == null) return null;
+            double[] result = null;
+            double offset = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                double next = raw[i];
+                if (next < 0 || next > 65535 || next != Math.Truncate(next)) return null;
+                if (i > 0 && next < raw[i - 1])
+                {
+                    if (raw[i - 1] < 65000 || next > 535) return null;
+                    if (result == null) result = (double[])raw.Clone();
+                    offset += 65536;
+                }
+                if (result != null) result[i] = next + offset;
+            }
+            return result;
+        }
+
+        public static int NearestTime(double[] time, double target)
+        {
+            int i = Array.BinarySearch(time, target);
+            if (i >= 0) return i;
+            i = ~i;
+            if (i == 0) return 0;
+            if (i == time.Length) return i - 1;
+            return target - time[i - 1] <= time[i] - target ? i - 1 : i;
+        }
+    }
+}
