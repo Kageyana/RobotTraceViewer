@@ -27,6 +27,10 @@ namespace RobotTraceViewer
         private bool updating, busy, expanded;
         private readonly List<LogItem> items = new List<LogItem>();
         private readonly CoursePlot coursePlot = new CoursePlot();
+        private readonly CheckBox showPrimary = Check("一次走行");
+        private readonly CheckBox showWhiteLine = Check("復元白線");
+        private readonly Label primaryWarning = Label("", Palette.Orange);
+        private PrimaryOverlay primary;
         private readonly TimePlot analysisPlot = new TimePlot();
         private readonly SensorView sensor = new SensorView();
         private readonly TimePlot[] plots = new TimePlot[5];
@@ -187,18 +191,41 @@ namespace RobotTraceViewer
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
-            var header = Table(3, 1);
+            var header = Table(6, 1);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
-            loaded.Dock = DockStyle.Fill; loaded.AutoEllipsis = true;
+            loaded.Dock = DockStyle.Fill; loaded.AutoSize = false; loaded.AutoEllipsis = true;
             header.Controls.Add(loaded, 0, 0);
+            showPrimary.Visible = false;
+            showPrimary.Anchor = AnchorStyles.Left;
+            showPrimary.ForeColor = Palette.Primary;
+            showPrimary.CheckedChanged += (s, e) => {
+                if (updating) return;
+                settings.ShowPrimary = showPrimary.Checked;
+                coursePlot.SetPrimary(showPrimary.Checked ? primary : null);
+            };
+            header.Controls.Add(showPrimary, 1, 0);
+            primaryWarning.Visible = false;
+            header.Controls.Add(primaryWarning, 2, 0);
             var rotate = Button("90° 回転", async () => {
                 if (course != null && !busy) await UpdateCourse(settings, (rotation + 270) % 360);
             });
             expand = Button("拡大", ToggleExpand);
-            header.Controls.Add(rotate, 1, 0);
-            header.Controls.Add(expand, 2, 0);
+            showWhiteLine.Visible = false;
+            showWhiteLine.Anchor = AnchorStyles.Left;
+            showWhiteLine.ForeColor = Palette.Text;
+            showWhiteLine.CheckedChanged += (s, e) => {
+                if (updating) return;
+                settings.ShowWhiteLine = showWhiteLine.Checked;
+                coursePlot.ShowLine(showWhiteLine.Checked);
+            };
+            header.Controls.Add(showWhiteLine, 3, 0);
+            header.Controls.Add(rotate, 4, 0);
+            header.Controls.Add(expand, 5, 0);
             table.Controls.Add(header, 0, 0);
 
             coursePlot.Dock = DockStyle.Fill;
@@ -664,6 +691,29 @@ namespace RobotTraceViewer
                     SetColumns(column, names, choice, true, columnsChanged);
                 }
                 if (settingsChanged) LoadFields(settings);
+                primary = data == null ? null : data.Primary;
+                var line = data == null ? null : data.Line;
+                bool ready = line != null && line.Error == null;
+                showWhiteLine.Visible = ready;
+                showWhiteLine.Checked = ready && settings.ShowWhiteLine;
+                if (ready)
+                {
+                    showWhiteLine.Text = line.Complete ? "復元白線" : "復元白線（一部）";
+                    Report(showWhiteLine.Text + "　一次 " + (primary == null ? Path.GetFileNameWithoutExtension(log.Path) : primary.Number)
+                        + "　" + line.Samples.Count + " 点　円弧 " + line.Arcs + " か所　補間 " + line.Filled
+                        + " 点　欠測 " + line.Gaps + " 区間　" + line.Correction + "　" + line.Forward, false);
+                }
+                else if (line != null) Report("白線の復元不可　" + line.Error, true);
+                bool available = primary != null && primary.Error == null;
+                showPrimary.Visible = available;
+                showPrimary.Checked = available && settings.ShowPrimary;
+                primaryWarning.Visible = primary != null && !available;
+                if (available) showPrimary.Text = "一次 " + primary.Number;
+                else if (primary != null)
+                {
+                    primaryWarning.Text = primary.Number == null ? "一次の参照先不明" : "一次 " + primary.Number + "（読込不可）";
+                    Report(primaryWarning.Text + "　" + primary.Error, true);
+                }
             }
             finally { updating = false; }
             UpdateAppliedFormulas();
@@ -677,6 +727,8 @@ namespace RobotTraceViewer
                 for (int i = 0; i < flags.Length; i++)
                     if (settings.FlagEnabled[i]) flags[i] = log.Column(settings.Flags[i]);
             coursePlot.SetData(course, data == null ? null : data.ShortcutX, data == null ? null : data.ShortcutY, flags, settings.Reverse);
+            coursePlot.SetLine(data == null ? null : data.Line, rotation, showWhiteLine.Checked);
+            coursePlot.SetPrimary(showPrimary.Checked ? primary : null);
             sensor.SetData(log, course);
             for (int i = 0; i < plots.Length; i++) RefreshGraph(i);
             SetAnalysis(data == null ? null : data.Left, data == null ? null : data.Right);
@@ -841,7 +893,8 @@ namespace RobotTraceViewer
                 Folder = settings.Folder, Time = timeFormula.Text.Trim(), Speed = speedFormula.Text.Trim(),
                 Gyro = gyroFormula.Text.Trim(), Diff = diff.Checked, Radians = radians.Checked, Reverse = reverse.Checked,
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
-                Scale = (double)gyroScale.Value, Match = settings.Match
+                Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
+                ShowWhiteLine = settings.ShowWhiteLine
             };
             candidate.Graphs = (string[])settings.Graphs.Clone();
             for (int i = 0; i < 3; i++)
@@ -1048,11 +1101,15 @@ namespace RobotTraceViewer
     {
         public readonly LogData Log;
         public readonly Course Course;
+        public readonly PrimaryOverlay Primary;
+        public readonly WhiteLine Line;
         public readonly double[] Left, Right, ShortcutX, ShortcutY;
         public RenderData(LogData log, ViewerSettings settings, double rotation)
         {
             Log = log;
-            Course = Course.Build(log, settings.Time, settings.Speed, settings.Gyro, settings.Diff, settings.Radians, settings.Scale, rotation);
+            Course = Course.Build(log, settings, rotation);
+            Primary = PrimaryOverlay.Read(log, settings, rotation);
+            Line = Primary == null ? WhiteLine.Build(log) : Primary.Line;
             Left = settings.Analysis[0].Apply(log);
             Right = settings.Analysis[1].Apply(log);
             if (settings.Shortcut)
@@ -1064,6 +1121,56 @@ namespace RobotTraceViewer
         public static RenderData Read(string file, ViewerSettings settings, double rotation)
         {
             return new RenderData(LogData.Read(file), settings, rotation);
+        }
+    }
+
+    internal sealed class PrimaryOverlay
+    {
+        public readonly string Number, Error;
+        public readonly double[] X, Y;
+
+        public readonly WhiteLine Line;
+        private PrimaryOverlay(string number, Course course, string error, WhiteLine line = null)
+        {
+            Line = line;
+            Number = number;
+            Error = error;
+            if (course != null) { X = course.X; Y = course.Y; }
+        }
+
+        private static int ReadNumber(LogData log, string key)
+        {
+            string value;
+            int number;
+            return log.Meta.TryGetValue(key, out value) && int.TryParse(value.Trim(),
+                NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out number) ? number : -1;
+        }
+
+        public static PrimaryOverlay Read(LogData log, ViewerSettings settings, double rotation)
+        {
+            // 自動走行の一次ログは自分自身の番号を持つ。SLIPの参照先も一次番号で決める。
+            string mode = LogItem.Mode(log.Meta);
+            if (mode == "PRIMARY" || mode == "?") return null;
+            int number = ReadNumber(log, "primaryLogNumber");
+            if (number <= 0) return new PrimaryOverlay(null, null, "primaryLogNumber が未記録または不正です。");
+            string id = number.ToString(CultureInfo.InvariantCulture);
+            try
+            {
+                string file = Path.Combine(Path.GetDirectoryName(log.Path), id + ".csv");
+                var source = LogData.Read(file);
+                if (LogItem.Mode(source.Meta) != "PRIMARY" ||
+                    (source.Meta.ContainsKey("binaryLogNumber") && ReadNumber(source, "binaryLogNumber") != number))
+                    throw new FormatException("参照番号に一致する一次走行ログではありません。");
+                if (source.Meta.ContainsKey("logExpectedRows") && ReadNumber(source, "logExpectedRows") != source.Count)
+                    throw new FormatException("一次走行の記録行数が一致しません。");
+                return new PrimaryOverlay(id, Course.Build(source, settings, rotation), null, WhiteLine.Build(source));
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is FormatException
+                    || error is DecoderFallbackException || error is ArithmeticException)) throw;
+                return new PrimaryOverlay(id, null, error.Message);
+            }
         }
     }
 
@@ -1100,7 +1207,7 @@ namespace RobotTraceViewer
                 date = file.CreationTime.ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
                 size = Math.Ceiling(file.Length / 1024d).ToString(CultureInfo.InvariantCulture);
                 var meta = LogData.ReadListingHeader(file.FullName);
-                mode = Mode(Metadata(meta, "optimalTrace"), Metadata(meta, "requestedMode"));
+                mode = Mode(meta);
                 double code;
                 if (double.TryParse(Metadata(meta, "emcStop"), NumberStyles.Float, CultureInfo.InvariantCulture, out code)
                     && Course.Finite(code) && code >= 0 && code == Math.Truncate(code))
@@ -1120,8 +1227,9 @@ namespace RobotTraceViewer
             return meta.TryGetValue(key, out value) ? value.Trim().ToUpperInvariant() : "";
         }
 
-        private static string Mode(string value, string requested)
+        public static string Mode(Dictionary<string, string> meta)
         {
+            string value = Metadata(meta, "optimalTrace"), requested = Metadata(meta, "requestedMode");
             string[] labels = {"PRIMARY", "", "DISTANCE", "SHORTCUT", "PATH", "PATH_CURVE", "SHORTCUT_CURVE"};
             if (value == "SLIP" || (value.Length > 0 && labels.Contains(value))) return value;
             double n;

@@ -175,16 +175,24 @@ namespace RobotTraceViewer
             return string.IsNullOrWhiteSpace(equation) || string.Equals(equation.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static Course Build(LogData log, string timeEquation, string speedEquation, string gyroEquation,
-            bool diff, bool radians, double gyroScale, double rotationDegrees)
+        public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees)
         {
+            string timeEquation = settings.Time, speedEquation = settings.Speed, gyroEquation = settings.Gyro;
+            bool diff = settings.Diff, radians = settings.Radians;
+            double gyroScale = settings.Scale;
             if (IsAuto(timeEquation)) timeEquation = "cntlog / 1000";
             if (IsAuto(gyroEquation)) gyroEquation = "gyroVal_Z";
             if (IsAuto(speedEquation))
             {
-                if (diff) speedEquation = log.Has("encTotalL") && log.Has("encTotalR")
-                    ? "(encTotalL + encTotalR) / 2 / 58.019" : "encTotalN / 58.019";
-                else speedEquation = (log.Has("encCurrentCorr_p") ? "encCurrentCorr_p" : "encCurrentN") + " / 58.019 * 1000";
+                string text, divisor = "58.019";
+                double pulses;
+                if (log.Meta.TryGetValue("encoderPulsePerMeter", out text) &&
+                    double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out pulses)
+                    && Finite(pulses) && pulses > 0)
+                    divisor = (pulses / 1000).ToString("R", CultureInfo.InvariantCulture);
+                if (diff) speedEquation = (log.Has("encTotalL") && log.Has("encTotalR")
+                    ? "(encTotalL + encTotalR) / 2" : "encTotalN") + " / " + divisor;
+                else speedEquation = (log.Has("encCurrentCorr_p") ? "encCurrentCorr_p" : "encCurrentN") + " / " + divisor + " * 1000";
             }
 
             int count = log.Count;

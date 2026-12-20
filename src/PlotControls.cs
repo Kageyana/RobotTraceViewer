@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -15,6 +16,7 @@ namespace RobotTraceViewer
         public static readonly Color Text = Color.FromArgb(232, 239, 247);
         public static readonly Color Muted = Color.FromArgb(165, 184, 203);
         public static readonly Color Cyan = Color.FromArgb(78, 221, 224);
+        public static readonly Color Primary = Color.FromArgb(205, 164, 255);
         public static readonly Color Orange = Color.FromArgb(255, 178, 103);
         public static readonly Color Cursor = Color.FromArgb(255, 113, 155);
 
@@ -94,6 +96,10 @@ namespace RobotTraceViewer
     internal sealed class CoursePlot : CachedPlot
     {
         private Course course;
+        private PrimaryOverlay primary;
+        private WhiteLine line;
+        private WhiteLine.Vec[] linePoints;
+        private bool showLine;
         private double[] shortcutX, shortcutY;
         private double[][] flags;
         private bool reverse;
@@ -108,6 +114,25 @@ namespace RobotTraceViewer
         public void SetData(Course data, double[] sx, double[] sy, double[][] markers, bool flip)
         {
             course = data; shortcutX = sx; shortcutY = sy; flags = markers; reverse = flip;
+            Redraw();
+        }
+
+        public void SetPrimary(PrimaryOverlay overlay)
+        {
+            primary = overlay;
+            Redraw();
+        }
+
+        public void SetLine(WhiteLine data, double rotation, bool visible)
+        {
+            line = data;
+            linePoints = data == null || data.Error != null ? null : data.Rotated(rotation);
+            ShowLine(visible);
+        }
+
+        public void ShowLine(bool visible)
+        {
+            showLine = visible && linePoints != null;
             Redraw();
         }
 
@@ -133,6 +158,7 @@ namespace RobotTraceViewer
         }
 
         private double X(int i) { return reverse ? -course.X[i] : course.X[i]; }
+        private double PrimaryX(int i) { return reverse ? -primary.X[i] : primary.X[i]; }
         private PointF PointAt(double x, double y)
         {
             return new PointF(left + (float)((x - minX) * scale), bottom - (float)((y - minY) * scale));
@@ -155,6 +181,20 @@ namespace RobotTraceViewer
                 minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
                 maxSpeed = Math.Max(maxSpeed, speed); minSpeed = Math.Min(minSpeed, speed);
             }
+            if (primary != null)
+                for (int i = 0; i < primary.X.Length; i++)
+                {
+                    double x = PrimaryX(i), y = primary.Y[i];
+                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                }
+            if (showLine)
+                foreach (var p in linePoints)
+                {
+                    double x = reverse ? -p.X : p.X;
+                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, p.Y); maxY = Math.Max(maxY, p.Y);
+                }
             double dx = Math.Max(200, maxX - minX + 200), dy = Math.Max(200, maxY - minY + 200);
             minX = minX / 2 + maxX / 2 - dx / 2;
             minY = minY / 2 + maxY / 2 - dy / 2;
@@ -164,6 +204,21 @@ namespace RobotTraceViewer
             left = plot.Left + (plot.Width - (float)(dx * scale)) / 2;
             bottom = plot.Bottom - (plot.Height - (float)(dy * scale)) / 2;
             Grid(g, plot);
+
+            if (primary != null)
+            {
+                // 短い区間ごとに破線の始点がリセットされないよう、一筆で描く。
+                var points = new PointF[primary.X.Length];
+                for (int i = 0; i < points.Length; i++) points[i] = PointAt(PrimaryX(i), primary.Y[i]);
+                using (var pen = new Pen(Palette.Primary, 3.4f))
+                {
+                    pen.DashPattern = new[] {2.4f, 1.6f};
+                    pen.LineJoin = LineJoin.Round;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.DrawLines(pen, points);
+                    g.SmoothingMode = SmoothingMode.None;
+                }
+            }
 
             using (var pen = new Pen(Palette.Cyan, 1.7f))
             {
@@ -188,6 +243,28 @@ namespace RobotTraceViewer
                         g.DrawLine(pen, prior, point);
                         prior = point;
                     }
+                }
+            }
+            if (showLine)
+            {
+                var points = new List<PointF>();
+                using (var pen = new Pen(Color.White, 1.6f))
+                {
+                    pen.DashPattern = new[] {4f, 2.5f};
+                    pen.LineJoin = LineJoin.Round;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    for (int i = 0; i < linePoints.Length; i++)
+                    {
+                        if (line.Samples[i].Break)
+                        {
+                            if (points.Count > 1) g.DrawLines(pen, points.ToArray());
+                            points.Clear();
+                        }
+                        var p = linePoints[i];
+                        points.Add(PointAt(reverse ? -p.X : p.X, p.Y));
+                    }
+                    if (points.Count > 1) g.DrawLines(pen, points.ToArray());
+                    g.SmoothingMode = SmoothingMode.None;
                 }
             }
             if (flags != null)

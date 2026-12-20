@@ -11,6 +11,8 @@ namespace RobotTraceViewer
         public string Folder, Time = "auto", Speed = "auto", Gyro = "auto";
         public bool Diff, Radians, Shortcut, Match, Reverse;
         public bool GraphClick = true;
+        public bool ShowPrimary = true;
+        public bool ShowWhiteLine = true;
         public int ShortcutWindow = 15;
         public double Scale = 1;
         public string[] Graphs = {"encCurrentN", "targetSpeed", "lineTraceCtrl", "gyroVal_Z", "encCurrentCorr_p"};
@@ -44,6 +46,8 @@ namespace RobotTraceViewer
             settings.Diff = Boolean(fields, "diffCheckBox", false);
             settings.Radians = Boolean(fields, "radsCheckBox", false);
             settings.Shortcut = Boolean(fields, "plotSwitch", false);
+            settings.ShowPrimary = Boolean(fields, "showPrimary", true);
+            settings.ShowWhiteLine = Boolean(fields, "showWhiteLine", true);
             settings.Match = Boolean(fields, "ylimMatch", false);
             settings.GraphClick = Boolean(fields, "graphClick", true);
             settings.ShortcutWindow = Integer(fields, "windowSlider", settings.ShortcutWindow, 1, 50);
@@ -90,6 +94,8 @@ namespace RobotTraceViewer
                     Put(w, "timeEquation", Time); Put(w, "velocityEquation", Speed); Put(w, "angularVelocityEquation", Gyro);
                     Put(w, "diffCheckBox", State(Diff)); Put(w, "radsCheckBox", State(Radians));
                     Put(w, "switchDirection", Reverse ? "CCW" : "CW");
+                    Put(w, "showPrimary", State(ShowPrimary));
+                    Put(w, "showWhiteLine", State(ShowWhiteLine));
                     Put(w, "graphClick", State(GraphClick)); Put(w, "ylimMatch", On(Match)); Put(w, "plotSwitch", On(Shortcut));
                     Put(w, "windowSlider", ShortcutWindow.ToString(CultureInfo.InvariantCulture));
                     Put(w, "gyroScale", Scale.ToString("R", CultureInfo.InvariantCulture));
