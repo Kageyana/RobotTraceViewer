@@ -177,31 +177,13 @@ namespace RobotTraceViewer
 
         public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees)
         {
-            string timeEquation = settings.Time, speedEquation = settings.Speed, gyroEquation = settings.Gyro;
+            string gyroEquation = IsAuto(settings.Gyro) ? "gyroVal_Z" : settings.Gyro;
             bool diff = settings.Diff, radians = settings.Radians;
             double gyroScale = settings.Scale;
-            if (IsAuto(timeEquation)) timeEquation = "cntlog / 1000";
-            if (IsAuto(gyroEquation)) gyroEquation = "gyroVal_Z";
-            if (IsAuto(speedEquation))
-            {
-                string text, divisor = "58.019";
-                double pulses;
-                if (log.Meta.TryGetValue("encoderPulsePerMeter", out text) &&
-                    double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out pulses)
-                    && Finite(pulses) && pulses > 0)
-                    divisor = (pulses / 1000).ToString("R", CultureInfo.InvariantCulture);
-                if (diff) speedEquation = (log.Has("encTotalL") && log.Has("encTotalR")
-                    ? "(encTotalL + encTotalR) / 2" : "encTotalN") + " / " + divisor;
-                else speedEquation = (log.Has("encCurrentCorr_p") ? "encCurrentCorr_p" : "encCurrentN") + " / " + divisor + " * 1000";
-            }
-
+            string timeEquation, speedEquation;
+            var time = ReadTime(log, settings.Time, out timeEquation);
+            var input = ReadSpeedInput(log, settings.Speed, diff, out speedEquation);
             int count = log.Count;
-            var time = Equation.Compile(timeEquation).Evaluate(log, Unwrap(log.Column("cntlog")));
-            for (int i = 0; i < count; i++)
-                if (time[i] < 0 || (i > 0 && (!Finite(time[i] - time[i - 1]) || time[i] <= time[i - 1])))
-                    throw new FormatException("時間が非負の増加列になっていません (データ行 " + (i + 1) + ")。");
-
-            var input = Equation.Compile(speedEquation).Evaluate(log, null);
             var speed = diff ? new double[count] : input;
             var distance = diff ? input : new double[count];
             for (int i = 1; i < count; i++)
@@ -248,6 +230,35 @@ namespace RobotTraceViewer
                 oldHeading = heading; oldDistance = distance[i];
             }
             return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null);
+        }
+
+        public static double[] ReadTime(LogData log, string expression, out string applied)
+        {
+            applied = IsAuto(expression) ? "cntlog / 1000" : expression;
+            var time = Equation.Compile(applied).Evaluate(log, Unwrap(log.Column("cntlog")));
+            for (int i = 0; i < time.Length; i++)
+                if (time[i] < 0 || (i > 0 && (!Finite(time[i] - time[i - 1]) || time[i] <= time[i - 1])))
+                    throw new FormatException("時間が非負の増加列になっていません (データ行 " + (i + 1) + ")。");
+            return time;
+        }
+
+        public static double[] ReadSpeedInput(LogData log, string expression, bool diff, out string applied,
+            double fallbackPulsesPerMillimeter = 58.019)
+        {
+            applied = expression;
+            if (IsAuto(expression))
+            {
+                string text, divisor = fallbackPulsesPerMillimeter.ToString("R", CultureInfo.InvariantCulture);
+                double pulses;
+                if (log.Meta.TryGetValue("encoderPulsePerMeter", out text) &&
+                    double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out pulses)
+                    && Finite(pulses) && pulses > 0)
+                    divisor = (pulses / 1000).ToString("R", CultureInfo.InvariantCulture);
+                if (diff) applied = (log.Has("encTotalL") && log.Has("encTotalR")
+                    ? "(encTotalL + encTotalR) / 2" : "encTotalN") + " / " + divisor;
+                else applied = (log.Has("encCurrentCorr_p") ? "encCurrentCorr_p" : "encCurrentN") + " / " + divisor + " * 1000";
+            }
+            return Equation.Compile(applied).Evaluate(log, null);
         }
 
         private static double[] Unwrap(double[] raw)

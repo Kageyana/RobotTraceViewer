@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace RobotTraceViewer
@@ -15,7 +16,11 @@ namespace RobotTraceViewer
         public bool ShowWhiteLine = true;
         public int ShortcutWindow = 15;
         public double Scale = 1;
-        public string[] Graphs = {"encCurrentN", "targetSpeed", "lineTraceCtrl", "gyroVal_Z", "encCurrentCorr_p"};
+        private static readonly string[] GraphKeys = {"graphSpeed", "graphYaw"};
+        public List<GraphSeries>[] Graphs = {
+            new List<GraphSeries> {new GraphSeries("encCurrentN"), new GraphSeries("targetSpeed"), new GraphSeries("encCurrentCorr_p")},
+            new List<GraphSeries> {new GraphSeries("gyroVal_Z"), new GraphSeries("targetAngularvelo")}
+        };
         public string[] Flags = {"courseMarker", "", ""};
         public bool[] FlagEnabled = new bool[3];
         public readonly AnalysisChoice[] Analysis = {new AnalysisChoice(), new AnalysisChoice()};
@@ -59,8 +64,7 @@ namespace RobotTraceViewer
                 || !Course.Finite(scale) || scale < 0.9 || scale > 1.4)
                 throw new FormatException("gyroScale は 0.9～1.4 です。");
             settings.Scale = scale;
-            for (int i = 0; i < settings.Graphs.Length; i++)
-                settings.Graphs[i] = Get(fields, "data" + (i + 1), settings.Graphs[i]);
+            settings.ReadGraphs(fields);
             for (int i = 0; i < settings.Flags.Length; i++)
             {
                 settings.Flags[i] = Get(fields, "flag" + (i + 1), settings.Flags[i]);
@@ -99,7 +103,8 @@ namespace RobotTraceViewer
                     Put(w, "graphClick", State(GraphClick)); Put(w, "ylimMatch", On(Match)); Put(w, "plotSwitch", On(Shortcut));
                     Put(w, "windowSlider", ShortcutWindow.ToString(CultureInfo.InvariantCulture));
                     Put(w, "gyroScale", Scale.ToString("R", CultureInfo.InvariantCulture));
-                    for (int i = 0; i < Graphs.Length; i++) Put(w, "data" + (i + 1), Graphs[i]);
+                    for (int i = 0; i < Graphs.Length; i++)
+                        Put(w, GraphKeys[i], string.Join(",", Graphs[i].SelectMany(s => new[] {Csv.Escape(s.Name), State(s.Visible)})));
                     for (int i = 0; i < Flags.Length; i++)
                     {
                         Put(w, "flag" + (i + 1), Flags[i]); Put(w, "flagEnabled" + (i + 1), State(FlagEnabled[i]));
@@ -117,6 +122,38 @@ namespace RobotTraceViewer
                 else File.Move(temp, full);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        private void ReadGraphs(Dictionary<string, string> fields)
+        {
+            string[][] legacyKeys = {new[] {"data1", "data2", "data5"}, new[] {"data3", "data4"}};
+            for (int i = 0; i < Graphs.Length; i++)
+            {
+                var graph = Graphs[i];
+                string saved;
+                if (!fields.TryGetValue(GraphKeys[i], out saved))
+                {
+                    foreach (string key in legacyKeys[i])
+                    {
+                        string name = Get(fields, key, "");
+                        if (name.Length > 0 && !graph.Any(s => s.Name == name))
+                            graph.Add(new GraphSeries(name, false));
+                    }
+                    continue;
+                }
+                graph.Clear();
+                if (saved.Length == 0) continue;
+                var cells = Csv.Split(saved);
+                if (cells.Count % 2 != 0) throw new FormatException(GraphKeys[i] + " の系列設定が不正です。");
+                for (int j = 0; j < cells.Count; j += 2)
+                {
+                    bool visible;
+                    string name = cells[j];
+                    if (name.Length == 0 || graph.Any(s => s.Name == name) || !bool.TryParse(cells[j + 1], out visible))
+                        throw new FormatException(GraphKeys[i] + " の系列設定が不正です。");
+                    graph.Add(new GraphSeries(name, visible));
+                }
+            }
         }
 
         private static string Get(Dictionary<string, string> fields, string key, string fallback)
@@ -152,6 +189,18 @@ namespace RobotTraceViewer
         private static void Put(StreamWriter writer, string key, string value) { writer.WriteLine(key + "," + Csv.Escape(value)); }
         private static string State(bool value) { return value ? "true" : "false"; }
         private static string On(bool value) { return value ? "On" : "Off"; }
+    }
+
+    internal sealed class GraphSeries
+    {
+        public readonly string Name;
+        public bool Visible;
+
+        public GraphSeries(string name, bool visible = true)
+        {
+            Name = name;
+            Visible = visible;
+        }
     }
 
     internal sealed class AnalysisChoice

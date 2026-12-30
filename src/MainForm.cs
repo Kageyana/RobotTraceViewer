@@ -13,6 +13,13 @@ namespace RobotTraceViewer
 {
     internal sealed class MainForm : Form
     {
+        private const int OverlayHeaderHeight = 74;
+        private const string AllModes = "すべての走行モード";
+        private static readonly string[] GraphTitles = {"速度", "角速度"};
+        private static readonly Color[] SeriesColors = {
+            Palette.Cyan, Palette.Orange, Palette.Primary, Color.FromArgb(151, 224, 140),
+            Color.FromArgb(255, 145, 194), Color.FromArgb(130, 178, 255)
+        };
         private readonly string startupFile;
         private readonly string settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RobotTraceViewer.settings.csv");
         private readonly string defaultFolder = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "v2"));
@@ -26,6 +33,13 @@ namespace RobotTraceViewer
         private readonly Timer scrollTimer = new Timer {Interval = 16};
         private bool updating, busy, expanded;
         private readonly List<LogItem> items = new List<LogItem>();
+        private readonly List<ComparisonRun> comparisonRuns = new List<ComparisonRun>();
+        private readonly ToolTip comparisonTips = new ToolTip();
+        private FlowLayoutPanel comparisonLegend;
+        private Button addComparison, endComparison;
+        private double[] comparisonTime;
+        private double comparisonStart, comparisonSpan;
+        private bool Comparing { get { return comparisonRuns.Count > 0; } }
         private readonly CoursePlot coursePlot = new CoursePlot();
         private readonly CheckBox showPrimary = Check("一次走行");
         private readonly CheckBox showWhiteLine = Check("復元白線");
@@ -33,12 +47,15 @@ namespace RobotTraceViewer
         private PrimaryOverlay primary;
         private readonly TimePlot analysisPlot = new TimePlot();
         private readonly SensorView sensor = new SensorView();
-        private readonly TimePlot[] plots = new TimePlot[5];
-        private readonly ComboBox[] graphColumns = new ComboBox[5];
+        private readonly TimePlot[] plots = new TimePlot[GraphTitles.Length];
+        private readonly FlowLayoutPanel[] graphLegends = new FlowLayoutPanel[GraphTitles.Length];
+        private readonly Label[] graphCaptions = new Label[GraphTitles.Length];
+        private readonly Button[] graphSelectors = new Button[GraphTitles.Length];
         private readonly ComboBox[] flagColumns = new ComboBox[3];
         private readonly CheckBox[] flagChecks = new CheckBox[3];
         private readonly AnalysisFields[] analysis = new AnalysisFields[2];
         private readonly ComboBox runList = Combo();
+        private readonly ComboBox modeFilter = Combo();
         private Button previousLog, nextLog;
         private readonly SeekBar slider = new SeekBar();
         private readonly TableLayoutPanel split = new TableLayoutPanel();
@@ -68,7 +85,7 @@ namespace RobotTraceViewer
         private readonly NumericUpDown gyroScale = Number(0.9m, 1.4m, 1);
         private Button expand;
         private TableLayoutPanel graphTable, analysisTable;
-        private readonly Button[] detailButtons = new Button[6];
+        private readonly Button[] detailButtons = new Button[GraphTitles.Length + 1];
         private int detailGraph = -1;
 
         public MainForm(string file)
@@ -90,6 +107,7 @@ namespace RobotTraceViewer
             DragDrop += async (s, e) => {
                 var files = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (files != null && files.Length == 1) await OpenFile(files[0]);
+                else if (files != null && files.Length > 1) await AddComparisonFiles(files, false);
             };
 
             var root = Table(1, 4);
@@ -129,7 +147,7 @@ namespace RobotTraceViewer
             root.Controls.Add(status, 0, 3);
 
             scrollTimer.Tick += (s, e) => AdvanceScroll();
-            Disposed += (s, e) => scrollTimer.Dispose();
+            Disposed += (s, e) => { scrollTimer.Dispose(); comparisonTips.Dispose(); };
             Shown += async (s, e) => await Initialize();
             FormClosing += (s, e) => {
                 try { settings.Save(settingsPath); }
@@ -139,18 +157,28 @@ namespace RobotTraceViewer
 
         private Control BuildToolbar()
         {
-            var table = Table(8, 1);
+            var table = Table(9, 1);
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 93));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 91));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 77));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 72));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
             table.Controls.Add(Button("フォルダ", async () => await PickFolder()), 0, 0);
             table.Controls.Add(Button("CSVを開く", async () => await PickFile()), 1, 0);
             table.Controls.Add(Button("再読込", async () => await OpenDirectory(settings.Folder, log == null ? null : log.Path, settings)), 2, 0);
+            modeFilter.Dock = DockStyle.Fill;
+            modeFilter.AccessibleName = "走行モードで絞り込む";
+            modeFilter.Items.Add(AllModes);
+            modeFilter.SelectedIndex = 0;
+            modeFilter.SelectedIndexChanged += (s, e) => {
+                if (updating) return;
+                UpdateList(items.Find(x => log != null && SamePath(x.Path, log.Path)));
+            };
+            table.Controls.Add(modeFilter, 3, 0);
             runList.Dock = DockStyle.Fill;
             runList.DropDownWidth = 515;
             runList.AccessibleName = "走行ログの一覧";
@@ -163,15 +191,15 @@ namespace RobotTraceViewer
                 UpdateLogNavigation();
                 await LoadSelectedLog();
             };
-            table.Controls.Add(runList, 3, 0);
-            table.Controls.Add(previousLog, 4, 0);
-            table.Controls.Add(nextLog, 5, 0);
+            table.Controls.Add(runList, 4, 0);
+            table.Controls.Add(previousLog, 5, 0);
+            table.Controls.Add(nextLog, 6, 0);
             runTime.Dock = DockStyle.Fill;
             runTime.AutoSize = false;
             runTime.AutoEllipsis = true;
-            table.Controls.Add(runTime, 6, 0);
+            table.Controls.Add(runTime, 7, 0);
             folderText.Dock = DockStyle.Fill; folderText.AutoSize = false; folderText.AutoEllipsis = true;
-            table.Controls.Add(folderText, 7, 0);
+            table.Controls.Add(folderText, 8, 0);
             UpdateLogNavigation();
             return table;
         }
@@ -179,6 +207,7 @@ namespace RobotTraceViewer
         private void UpdateLogNavigation()
         {
             int index = runList.SelectedIndex;
+            runList.Enabled = runList.Items.Count > 0;
             previousLog.Enabled = index > 0;
             nextLog.Enabled = index + 1 < runList.Items.Count;
         }
@@ -256,40 +285,120 @@ namespace RobotTraceViewer
         private void BuildGraphs()
         {
             var page = Page("グラフ");
-            var body = Table(1, 2);
+            var body = Table(1, 3);
             body.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            body.Controls.Add(TimeZoomBar(), 0, 0);
-            var table = Table(1, 10);
+            var toolbar = TimeZoomBar(comparisonControls: true);
+            addComparison = Button("CSVを比較", async () => await PickComparisonFiles());
+            endComparison = Button("比較を終了", EndComparison);
+            endComparison.Visible = false;
+            toolbar.Controls.Add(addComparison);
+            toolbar.Controls.Add(endComparison);
+            body.Controls.Add(toolbar, 0, 0);
+            comparisonLegend = Row();
+            comparisonLegend.WrapContents = true;
+            comparisonLegend.AutoScroll = true;
+            comparisonLegend.Visible = false;
+            body.Controls.Add(comparisonLegend, 0, 1);
+            var table = Table(1, 2 * plots.Length);
             graphTable = table;
             for (int i = 0; i < plots.Length; i++)
             {
                 int ix = i;
-                table.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
-                table.RowStyles.Add(new RowStyle(SizeType.Percent, 20));
-                var select = Table(3, 1);
-                select.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 75));
-                select.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                select.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-                select.Controls.Add(Label("系列 " + (i + 1), Palette.Muted), 0, 0);
-                var col = Combo();
-                col.Dock = DockStyle.Fill;
-                col.AccessibleName = "系列 " + (i + 1) + " のログ列";
-                graphColumns[i] = col;
-                col.SelectedIndexChanged += (s, e) => {
-                    if (updating || course == null || col.SelectedItem == null) return;
-                    settings.Graphs[ix] = (string)col.SelectedItem;
-                    RefreshGraph(ix);
-                };
-                select.Controls.Add(col, 1, 0);
-                select.Controls.Add(DetailButton(ix), 2, 0);
-                table.Controls.Add(select, 0, 2 * i);
+                table.RowStyles.Add(new RowStyle(SizeType.Absolute, OverlayHeaderHeight));
+                table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                var header = Table(1, 2);
+                header.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                graphSelectors[i] = Button("系列を選択", () => EditGraphSeries(ix));
+                graphSelectors[i].AccessibleName = GraphTitles[i] + "の系列を選択";
+                graphSelectors[i].Enabled = false;
+                graphCaptions[i] = Label(GraphTitles[i], Palette.Text);
+                header.Controls.Add(Row(graphCaptions[i], graphSelectors[i], DetailButton(ix)), 0, 0);
+                var legend = Row();
+                legend.WrapContents = true;
+                legend.AutoScroll = true;
+                graphLegends[i] = legend;
+                header.Controls.Add(legend, 0, 1);
+                table.Controls.Add(header, 0, 2 * i);
                 plots[i] = new TimePlot {Dock = DockStyle.Fill};
-                WirePlot(plots[i]);
+                WirePlot(plots[i], comparisonControls: true);
                 table.Controls.Add(plots[i], 0, 2 * i + 1);
             }
-            body.Controls.Add(table, 0, 1);
+            body.Controls.Add(table, 0, 2);
             page.Controls.Add(body);
+        }
+
+        private void EditGraphSeries(int index)
+        {
+            if (log == null || busy) return;
+            var graph = settings.Graphs[index];
+            var existing = graph.ToDictionary(s => s.Name, StringComparer.Ordinal);
+            var columns = log.Names.Concat(existing.Keys).Distinct().OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
+            using (var dialog = new Form {
+                Text = GraphTitles[index] + "の系列", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(415, 427), FormBorderStyle = FormBorderStyle.FixedDialog,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Font,
+                BackColor = Palette.Background, ForeColor = Palette.Text, AutoScaleMode = AutoScaleMode.Dpi
+            })
+            {
+                var list = new CheckedListBox {
+                    Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false,
+                    BackColor = Palette.Surface, ForeColor = Palette.Text, AccessibleName = "グラフに追加するログ列"
+                };
+                foreach (string name in columns) list.Items.Add(name, existing.ContainsKey(name));
+                var ok = Button("適用", () => { });
+                ok.DialogResult = DialogResult.OK;
+                var cancel = Button("キャンセル", () => { });
+                cancel.DialogResult = DialogResult.Cancel;
+                dialog.AcceptButton = ok;
+                dialog.CancelButton = cancel;
+                var layout = Table(1, 2);
+                layout.Padding = new Padding(10);
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+                layout.Controls.Add(list, 0, 0);
+                layout.Controls.Add(Row(ok, cancel), 0, 1);
+                dialog.Controls.Add(layout);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var selected = list.CheckedItems.Cast<string>().ToArray();
+                var keep = new HashSet<string>(selected, StringComparer.Ordinal);
+                graph.RemoveAll(s => !keep.Contains(s.Name));
+                foreach (string name in selected)
+                    if (!existing.ContainsKey(name)) graph.Add(new GraphSeries(name));
+            }
+            RebuildLegend(index);
+            RefreshGraphWindow(index);
+        }
+
+        private void RebuildLegend(int index)
+        {
+            var legend = graphLegends[index];
+            var graph = settings.Graphs[index];
+            graphSelectors[index].Enabled = log != null;
+            legend.SuspendLayout();
+            try
+            {
+                while (legend.Controls.Count > 0) legend.Controls[0].Dispose();
+                if (log == null) return;
+                for (int i = 0; i < graph.Count; i++)
+                {
+                    var series = graph[i];
+                    bool available = log.Has(series.Name);
+                    var check = Check(available ? series.Name : series.Name + "（列なし）");
+                    check.ForeColor = SeriesColors[i % SeriesColors.Length];
+                    check.Enabled = available;
+                    check.Checked = available && series.Visible;
+                    check.Margin = new Padding(4, 1, 10, 1);
+                    check.CheckedChanged += (s, e) => {
+                        series.Visible = check.Checked;
+                        RefreshGraphWindow(index);
+                    };
+                    legend.Controls.Add(check);
+                }
+            }
+            finally { legend.ResumeLayout(true); }
         }
 
         private void BuildAnalysis()
@@ -330,19 +439,31 @@ namespace RobotTraceViewer
             page.Controls.Add(table);
         }
 
-        private FlowLayoutPanel TimeZoomBar(Button detail = null)
+        private FlowLayoutPanel TimeZoomBar(Button detail = null, bool comparisonControls = false)
         {
-            var more = Button("＋", () => ZoomAtCursor(1));
-            var less = Button("－", () => ZoomAtCursor(-1));
+            var more = Button("＋", () => ZoomAtCursor(1, comparisonControls));
+            var less = Button("－", () => ZoomAtCursor(-1, comparisonControls));
             more.AccessibleName = "時間軸を拡大";
             less.AccessibleName = "時間軸を縮小";
-            var all = Button("全範囲", () => Zoom(-1, 0));
+            var all = Button("全範囲", () => {
+                if (comparisonControls && Comparing) ZoomComparison(-1, 0);
+                else Zoom(-1, 0);
+            });
             var caption = Label("時間軸", Palette.Muted);
             return detail == null ? Row(caption, more, less, all) : Row(caption, more, less, all, detail);
         }
 
-        private void ZoomAtCursor(int sign)
+        private void ZoomAtCursor(int sign, bool comparisonControls)
         {
+            if (comparisonControls && Comparing)
+            {
+                var time = ComparisonCursor();
+                double cursor = time == null ? double.NaN : time[row];
+                double centerTime = cursor >= comparisonStart && cursor <= comparisonStart + comparisonSpan
+                    ? cursor : comparisonStart + comparisonSpan / 2;
+                ZoomComparison(centerTime, sign);
+                return;
+            }
             int center = row >= rangeStart && row <= rangeEnd ? row : rangeStart + (rangeEnd - rangeStart) / 2;
             Zoom(center, sign);
         }
@@ -370,7 +491,7 @@ namespace RobotTraceViewer
                     bool visible = !single || i == index;
                     graphTable.GetControlFromPosition(0, 2 * i).Visible = visible;
                     plots[i].Visible = visible;
-                    graphTable.RowStyles[2 * i].Height = visible ? 27 : 0;
+                    graphTable.RowStyles[2 * i].Height = visible ? (Comparing ? 32 : OverlayHeaderHeight) : 0;
                     var style = graphTable.RowStyles[2 * i + 1];
                     style.SizeType = visible ? SizeType.Percent : SizeType.Absolute;
                     style.Height = visible ? 100 : 0;
@@ -514,13 +635,19 @@ namespace RobotTraceViewer
             return page;
         }
 
-        private void WirePlot(TimePlot plot)
+        private void WirePlot(TimePlot plot, bool comparisonControls = false)
         {
             plot.RowSelected += i => { if (settings.GraphClick) SelectRow(i); };
             plot.RowStepped += Step;
-            plot.Zoomed += Zoom;
-            plot.PanStarted += StopFollowForPan;
-            plot.PanRequested += PanTime;
+            plot.Zoomed += (time, sign) => {
+                if (comparisonControls && Comparing) ZoomComparison(time, sign);
+                else if (course != null) Zoom(time < 0 ? -1 : Course.NearestTime(course.Time, time), sign);
+            };
+            plot.PanStarted += () => { if (!comparisonControls || !Comparing) StopFollowForPan(); };
+            plot.PanRequested += start => {
+                if (comparisonControls && Comparing) SetComparisonWindow(start, comparisonSpan);
+                else PanTime(start);
+            };
         }
 
         private async Task Initialize()
@@ -553,8 +680,190 @@ namespace RobotTraceViewer
         private async Task PickFile()
         {
             if (busy) return;
-            using (var file = new OpenFileDialog {Filter = "走行ログ (*.csv)|*.csv", InitialDirectory = settings.Folder})
-                if (file.ShowDialog(this) == DialogResult.OK) await OpenFile(file.FileName);
+            using (var file = new OpenFileDialog {
+                Filter = "走行ログ (*.csv)|*.csv", InitialDirectory = settings.Folder, Multiselect = true
+            })
+            {
+                if (file.ShowDialog(this) != DialogResult.OK) return;
+                if (file.FileNames.Length == 1) await OpenFile(file.FileName);
+                else await AddComparisonFiles(file.FileNames, false);
+            }
+        }
+
+        private async Task PickComparisonFiles()
+        {
+            if (busy) return;
+            using (var file = new OpenFileDialog {
+                Title = "比較する走行ログを選択", Filter = "走行ログ (*.csv)|*.csv",
+                InitialDirectory = settings.Folder, Multiselect = true
+            })
+                if (file.ShowDialog(this) == DialogResult.OK) await AddComparisonFiles(file.FileNames, true);
+        }
+
+        private async Task AddComparisonFiles(string[] files, bool includeCurrent)
+        {
+            if (busy) return;
+            var requested = includeCurrent && !Comparing && log != null
+                ? new[] {log.Path}.Concat(files) : files.AsEnumerable();
+            var existing = new HashSet<string>(comparisonRuns.Select(run => run.Path), StringComparer.OrdinalIgnoreCase);
+            string[] paths = requested.Select(Path.GetFullPath).Where(existing.Add).ToArray();
+            if (paths.Length == 0)
+            {
+                Report("選択したCSVは比較に追加済みです。", false);
+                return;
+            }
+            await Work("比較するCSVを読み込み中…", async () => {
+                var result = await Task.Run(() => ReadComparisonFiles(paths));
+                if (IsDisposed) return;
+                comparisonRuns.AddRange(result.Item1);
+                if (result.Item1.Count > 0)
+                {
+                    comparisonTime = comparisonRuns.OrderByDescending(run => run.Time[run.Time.Length - 1]).First().Time;
+                    comparisonStart = 0;
+                    comparisonSpan = comparisonTime[comparisonTime.Length - 1];
+                    if (expanded) ToggleExpand();
+                    tabs.SelectedIndex = 0;
+                    UpdateComparisonControls();
+                    RefreshComparisonPlots();
+                }
+                foreach (string error in result.Item2) Report(error, true);
+                string summary = result.Item1.Count == 0 ? "比較に追加できるCSVがありません。"
+                    : string.Format("比較する走行ログ {0} 件", comparisonRuns.Count);
+                if (result.Item2.Count > 0) summary += "　読み込み結果はコンソールに表示されます。";
+                Report(summary, result.Item2.Count > 0);
+            });
+        }
+
+        private static Tuple<List<ComparisonRun>, List<string>> ReadComparisonFiles(string[] paths)
+        {
+            var runs = new List<ComparisonRun>();
+            var messages = new List<string>();
+            foreach (string path in paths)
+            {
+                string name = Path.GetFileName(path);
+                try
+                {
+                    if (!string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))
+                        throw new FormatException("走行ログのCSVを指定してください。");
+                    var run = ComparisonRun.Read(path);
+                    runs.Add(run);
+                    if (run.Speed == null) messages.Add(name + "　速度の列がありません。");
+                    if (run.Yaw == null) messages.Add(name + "　角速度の列 gyroVal_Z がありません。");
+                }
+                catch (Exception error)
+                {
+                    if (!(error is FormatException || error is IOException || error is UnauthorizedAccessException
+                        || error is DecoderFallbackException || error is ArithmeticException)) throw;
+                    messages.Add(name + "　" + error.Message);
+                }
+            }
+            return Tuple.Create(runs, messages);
+        }
+
+        private void UpdateComparisonControls()
+        {
+            var body = (TableLayoutPanel)comparisonLegend.Parent;
+            body.SuspendLayout();
+            try
+            {
+                comparisonTips.RemoveAll();
+                while (comparisonLegend.Controls.Count > 0) comparisonLegend.Controls[0].Dispose();
+                var duplicates = new HashSet<string>(comparisonRuns.GroupBy(run => Path.GetFileName(run.Path), StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Count() > 1).Select(group => group.Key), StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < comparisonRuns.Count; i++)
+                {
+                    var run = comparisonRuns[i];
+                    string name = Path.GetFileName(run.Path);
+                    var check = Check(duplicates.Contains(name) ? (i + 1) + "  " + name : name);
+                    check.ForeColor = ComparisonColor(i);
+                    check.Checked = run.Visible;
+                    check.Margin = new Padding(4, 1, 10, 1);
+                    check.CheckedChanged += (s, e) => {
+                        run.Visible = check.Checked;
+                        RefreshComparisonPlots();
+                    };
+                    comparisonTips.SetToolTip(check, run.Path);
+                    comparisonLegend.Controls.Add(check);
+                }
+                comparisonLegend.Visible = Comparing;
+                body.RowStyles[1].Height = Comparing ? 49 : 0;
+                addComparison.Text = Comparing ? "比較CSVを追加" : "CSVを比較";
+                endComparison.Visible = Comparing;
+                for (int i = 0; i < plots.Length; i++)
+                {
+                    graphCaptions[i].Text = GraphTitles[i] + (Comparing ? (i == 0 ? " (m/s)" : " (°/s)") : "");
+                    graphSelectors[i].Visible = graphLegends[i].Visible = !Comparing;
+                }
+                SetGraphDetail(detailGraph);
+            }
+            finally { body.ResumeLayout(true); }
+        }
+
+        private double[] ComparisonCursor()
+        {
+            var active = comparisonRuns.Find(run => log != null && SamePath(run.Path, log.Path));
+            return active != null && active.Time.Length == log.Count ? active.Time : null;
+        }
+
+        private static Color ComparisonColor(int index)
+        {
+            if (index < SeriesColors.Length) return SeriesColors[index];
+            double angle = index * Math.PI * (3 - Math.Sqrt(5));
+            return Color.FromArgb(
+                (int)(176 + 72 * Math.Cos(angle)),
+                (int)(176 + 72 * Math.Cos(angle + 2 * Math.PI / 3)),
+                (int)(176 + 72 * Math.Cos(angle + 4 * Math.PI / 3)));
+        }
+
+        private void RefreshComparisonPlots()
+        {
+            var cursorTime = ComparisonCursor();
+            for (int graph = 0; graph < plots.Length; graph++)
+            {
+                var series = new List<PlotSeries>();
+                for (int i = 0; i < comparisonRuns.Count; i++)
+                {
+                    var run = comparisonRuns[i];
+                    var values = graph == 0 ? run.Speed : run.Yaw;
+                    if (run.Visible && values != null)
+                        series.Add(new PlotSeries(run.Time, values, ComparisonColor(i)));
+                }
+                plots[graph].SetComparison(comparisonTime, cursorTime, series.ToArray());
+                plots[graph].SetWindow(comparisonStart, comparisonStart + comparisonSpan);
+            }
+        }
+
+        private void ZoomComparison(double center, int sign)
+        {
+            double duration = comparisonTime[comparisonTime.Length - 1];
+            double minimum = Math.Min(0.001, duration);
+            double span = sign == 0 ? duration : Math.Min(duration, Math.Max(minimum, comparisonSpan * (sign > 0 ? 0.65 : 1.55)));
+            double fraction = (center - comparisonStart) / comparisonSpan;
+            SetComparisonWindow(center - fraction * span, span);
+            if (span == duration)
+                foreach (var plot in plots) plot.ResetView();
+        }
+
+        private void SetComparisonWindow(double start, double span)
+        {
+            double duration = comparisonTime[comparisonTime.Length - 1];
+            comparisonStart = Math.Max(0, Math.Min(duration - span, start));
+            comparisonSpan = span;
+            foreach (var plot in plots) plot.SetWindow(comparisonStart, Math.Min(duration, comparisonStart + span));
+        }
+
+        private void EndComparison()
+        {
+            if (busy) return;
+            comparisonRuns.Clear();
+            comparisonTime = null;
+            UpdateComparisonControls();
+            for (int i = 0; i < plots.Length; i++)
+            {
+                RebuildLegend(i);
+                RefreshGraphWindow(i);
+            }
+            Report("走行比較を終了しました。", false);
         }
 
         private async Task OpenFile(string file)
@@ -564,10 +873,10 @@ namespace RobotTraceViewer
                 Report("走行ログのCSVを指定してください。", true);
                 return;
             }
-            await OpenDirectory(Path.GetDirectoryName(file), file, settings);
+            await OpenDirectory(Path.GetDirectoryName(file), file, settings, revealChosen: true);
         }
 
-        private async Task OpenDirectory(string folder, string chosen, ViewerSettings candidate, bool importing = false)
+        private async Task OpenDirectory(string folder, string chosen, ViewerSettings candidate, bool importing = false, bool revealChosen = false)
         {
             await Work("ログ一覧を読み込み中…", async () => {
                 var selection = await Task.Run(() => {
@@ -598,10 +907,13 @@ namespace RobotTraceViewer
                 });
                 if (IsDisposed) return;
                 bool settingsChanged = !ReferenceEquals(settings, candidate);
+                string fullFolder = Path.GetFullPath(folder);
+                bool folderChanged = !SamePath(fullFolder, settings.Folder);
                 settings = candidate;
-                settings.Folder = Path.GetFullPath(folder);
+                settings.Folder = fullFolder;
                 folderText.Text = settings.Folder;
                 items.Clear(); items.AddRange(selection.Item1);
+                UpdateModes(folderChanged, revealChosen ? selection.Item2 : null);
                 UpdateList(selection.Item2);
                 rotation = 0;
                 Display(selection.Item3, true, settingsChanged);
@@ -637,9 +949,7 @@ namespace RobotTraceViewer
                 catch
                 {
                     if (IsDisposed || runList.SelectedItem != item) return;
-                    updating = true;
-                    try { runList.SelectedItem = items.Find(x => log != null && SamePath(x.Path, log.Path)); }
-                    finally { updating = false; UpdateLogNavigation(); }
+                    UpdateList(items.Find(x => log != null && SamePath(x.Path, log.Path)));
                     throw;
                 }
                 finally
@@ -655,6 +965,24 @@ namespace RobotTraceViewer
 
         private static bool SamePath(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
 
+        private void UpdateModes(bool reset, LogItem reveal)
+        {
+            string previous = reset ? AllModes : modeFilter.SelectedItem as string;
+            if (reveal != null && previous != AllModes && previous != reveal.RunMode) previous = AllModes;
+            var modes = items.Select(x => x.RunMode).Distinct().OrderBy(mode => mode, StringComparer.Ordinal).ToArray();
+            updating = true;
+            modeFilter.BeginUpdate();
+            try
+            {
+                modeFilter.Items.Clear();
+                modeFilter.Items.Add(AllModes);
+                modeFilter.Items.AddRange(modes);
+                modeFilter.SelectedItem = modes.Contains(previous) ? previous : AllModes;
+                modeFilter.Enabled = modes.Length > 0;
+            }
+            finally { modeFilter.EndUpdate(); updating = false; }
+        }
+
         private void UpdateList(LogItem selected)
         {
             updating = true;
@@ -662,8 +990,9 @@ namespace RobotTraceViewer
             try
             {
                 runList.Items.Clear();
-                runList.Items.AddRange(items.ToArray());
-                runList.SelectedItem = selected;
+                string mode = modeFilter.SelectedItem as string;
+                runList.Items.AddRange(items.Where(x => mode == AllModes || x.RunMode == mode).ToArray());
+                if (selected != null && runList.Items.Contains(selected)) runList.SelectedItem = selected;
             }
             finally { runList.EndUpdate(); updating = false; UpdateLogNavigation(); }
         }
@@ -680,8 +1009,6 @@ namespace RobotTraceViewer
             updating = true;
             try
             {
-                for (int i = 0; i < graphColumns.Length; i++)
-                    SetColumns(graphColumns[i], names, settings.Graphs[i], false, columnsChanged);
                 for (int i = 0; i < flagColumns.Length; i++)
                     SetColumns(flagColumns[i], names, settings.Flags[i], true, columnsChanged);
                 for (int i = 0; i < analysis.Length; i++)
@@ -730,7 +1057,19 @@ namespace RobotTraceViewer
             coursePlot.SetLine(data == null ? null : data.Line, rotation, showWhiteLine.Checked);
             coursePlot.SetPrimary(showPrimary.Checked ? primary : null);
             sensor.SetData(log, course);
-            for (int i = 0; i < plots.Length; i++) RefreshGraph(i);
+            if (Comparing)
+            {
+                var cursorTime = ComparisonCursor();
+                foreach (var plot in plots) plot.SetCursorTime(cursorTime);
+            }
+            else
+            {
+                for (int i = 0; i < plots.Length; i++)
+                {
+                    RebuildLegend(i);
+                    RefreshGraph(i);
+                }
+            }
             SetAnalysis(data == null ? null : data.Left, data == null ? null : data.Right);
             RefreshRange();
             slider.SetPosition(Math.Max(0, count - 1), row);
@@ -740,15 +1079,33 @@ namespace RobotTraceViewer
 
         private void RefreshGraph(int i)
         {
-            string name = graphColumns[i].SelectedItem as string;
-            plots[i].SetData(course == null ? null : course.Time, log == null || name == null ? null : log.Column(name),
-                name, null, null, false, false, i == plots.Length - 1);
+            var series = new List<PlotSeries>();
+            if (log != null)
+            {
+                var graph = settings.Graphs[i];
+                for (int j = 0; j < graph.Count; j++)
+                {
+                    var entry = graph[j];
+                    if (!entry.Visible) continue;
+                    var values = log.Column(entry.Name);
+                    if (values != null) series.Add(new PlotSeries(course.Time, values, SeriesColors[j % SeriesColors.Length]));
+                }
+            }
+            plots[i].SetSeries(course == null ? null : course.Time, series.ToArray());
+        }
+
+        private void RefreshGraphWindow(int index)
+        {
+            RefreshGraph(index);
+            if (course != null)
+                plots[index].SetWindow(visibleStart, Math.Min(course.Time[course.Time.Length - 1], visibleStart + rangeTimeSpan));
+            else plots[index].SetWindow(0, 0);
         }
 
         private void SetAnalysis(double[] first, double[] second)
         {
-            analysisPlot.SetData(course == null ? null : course.Time, first, settings.Analysis[0].Name,
-                second, settings.Analysis[1].Name, settings.Match, true, true);
+            analysisPlot.SetAnalysis(course == null ? null : course.Time, first, settings.Analysis[0].Name,
+                second, settings.Analysis[1].Name, settings.Match);
         }
 
         private void RefreshRange()
@@ -756,7 +1113,8 @@ namespace RobotTraceViewer
             scrollTimer.Stop();
             visibleStart = scrollTarget = course == null ? 0 : course.Time[rangeStart];
             rangeTimeSpan = course == null ? 0 : course.Time[rangeEnd] - visibleStart;
-            foreach (var p in plots) p.SetRange(rangeStart, rangeEnd);
+            if (!Comparing)
+                foreach (var p in plots) p.SetRange(rangeStart, rangeEnd);
             analysisPlot.SetRange(rangeStart, rangeEnd);
         }
 
@@ -806,7 +1164,8 @@ namespace RobotTraceViewer
             double next = Math.Max(time[0], Math.Min(time[time.Length - 1] - rangeTimeSpan, start));
             if (next == visibleStart) return;
             // Keep the Y locations of all charts while their shared time axis moves.
-            foreach (var plot in plots) plot.PinVerticalRange();
+            if (!Comparing)
+                foreach (var plot in plots) plot.PinVerticalRange();
             analysisPlot.PinVerticalRange();
             scrollTarget = next;
             SetVisibleWindow(next);
@@ -819,7 +1178,8 @@ namespace RobotTraceViewer
             double end = Math.Min(time[time.Length - 1], next + rangeTimeSpan);
             rangeStart = Math.Min(time.Length - 2, Course.NearestTime(time, next));
             rangeEnd = Math.Max(rangeStart + 1, Course.NearestTime(time, end));
-            foreach (var plot in plots) plot.SetWindow(next, end);
+            if (!Comparing)
+                foreach (var plot in plots) plot.SetWindow(next, end);
             analysisPlot.SetWindow(next, end);
         }
 
@@ -894,9 +1254,8 @@ namespace RobotTraceViewer
                 Gyro = gyroFormula.Text.Trim(), Diff = diff.Checked, Radians = radians.Checked, Reverse = reverse.Checked,
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
                 Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
-                ShowWhiteLine = settings.ShowWhiteLine
+                ShowWhiteLine = settings.ShowWhiteLine, Graphs = settings.Graphs
             };
-            candidate.Graphs = (string[])settings.Graphs.Clone();
             for (int i = 0; i < 3; i++)
             {
                 candidate.Flags[i] = Chosen(flagColumns[i], settings.Flags[i]);
@@ -1097,6 +1456,48 @@ namespace RobotTraceViewer
         }
     }
 
+    internal sealed class ComparisonRun
+    {
+        public readonly string Path;
+        public readonly double[] Time, Speed, Yaw;
+        public bool Visible = true;
+
+        private ComparisonRun(string path, double[] time, double[] speed, double[] yaw)
+        {
+            Path = path;
+            Time = time;
+            Speed = speed;
+            Yaw = yaw;
+        }
+
+        public static ComparisonRun Read(string path)
+        {
+            var log = LogData.Read(path);
+            string applied;
+            var time = Course.ReadTime(log, "auto", out applied);
+            double start = time[0];
+            for (int i = 0; i < time.Length; i++) time[i] -= start;
+
+            bool legacyV1 = log.Has("angle_Z") && log.Has("encTotalN")
+                && (log.Has("markerSensor") || log.Has("patternTrace"))
+                && !log.Has("imuAngle_Z") && !log.Has("encCurrentCorr_p");
+            double[] speed = null;
+            if (log.Has("encCurrentCorr_p") || log.Has("encCurrentN"))
+            {
+                speed = Course.ReadSpeedInput(log, "auto", false, out applied, legacyV1 ? 60.074 : 58.019);
+                for (int i = 0; i < speed.Length; i++) speed[i] /= 1000;
+            }
+            var yaw = log.Column("gyroVal_Z");
+            if (yaw != null && legacyV1)
+            {
+                // v1 records counterclockwise angular velocity in units of 0.0001 rad/s.
+                yaw = yaw.Select(value => value * (-180.0 / (10000 * Math.PI))).ToArray();
+            }
+            if (speed == null && yaw == null) throw new FormatException("速度と角速度の列がありません。");
+            return new ComparisonRun(log.Path, time, speed, yaw);
+        }
+    }
+
     internal sealed class RenderData
     {
         public readonly LogData Log;
@@ -1176,7 +1577,7 @@ namespace RobotTraceViewer
 
     internal sealed class LogItem
     {
-        public string Path, Name, Caption;
+        public string Path, Name, Caption, RunMode;
         public decimal Number;
         public override string ToString() { return Caption; }
 
@@ -1217,8 +1618,9 @@ namespace RobotTraceViewer
             catch (UnauthorizedAccessException) { }
             catch (FormatException) { }
             catch (DecoderFallbackException) { }
-            return new LogItem {Path = file.FullName, Name = file.Name,
-                Caption = file.Name + "    " + date + "    " + mode + "    Stop:" + stop + "    " + size + " KB"};
+            string runMode = mode == "?" ? "モード不明" : mode;
+            return new LogItem {Path = file.FullName, Name = file.Name, RunMode = runMode,
+                Caption = file.Name + "    " + date + "    " + runMode + "    Stop:" + stop + "    " + size + " KB"};
         }
 
         private static string Metadata(Dictionary<string, string> meta, string key)

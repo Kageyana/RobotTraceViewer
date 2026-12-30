@@ -364,20 +364,32 @@ namespace RobotTraceViewer
         }
     }
 
+    internal sealed class PlotSeries
+    {
+        public readonly double[] Time, Values;
+        public readonly Color Color;
+        public PlotSeries(double[] time, double[] values, Color color)
+        {
+            Time = time;
+            Values = values;
+            Color = color;
+        }
+    }
+
     internal sealed class TimePlot : CachedPlot
     {
-        private double[] time, first, second;
+        private double[] time, cursorTime, second;
+        private PlotSeries[] leftSeries = new PlotSeries[0];
         private string leftName, rightName;
-        private int from, to;
         private double windowStart, windowEnd;
-        private bool match, dual, summary;
+        private bool match, dual;
         private Range fullLeft, fullRight;
         private bool panning, verticalPinned;
         private Point panOrigin;
         private double panWindowStart, panSpan, panLeft, panRight, manualLeft, manualRight;
         public event Action<int> RowSelected;
         public event Action<int> RowStepped;
-        public event Action<int, int> Zoomed;
+        public event Action<double, int> Zoomed;
         public event Action PanStarted;
         public event Action<double> PanRequested;
 
@@ -386,21 +398,39 @@ namespace RobotTraceViewer
             get
             {
                 int top = dual ? 22 : 7;
-                int verticalPadding = dual ? (summary ? 47 : 44) : 27;
+                int verticalPadding = dual ? 47 : 27;
                 return new Rectangle(52, top, Math.Max(1, Width - (dual ? 105 : 64)), Math.Max(1, Height - verticalPadding));
             }
         }
 
-        public void SetData(double[] time, double[] first, string name, double[] second, string other, bool match, bool dual, bool summary)
+        public void SetSeries(double[] time, PlotSeries[] series)
+        {
+            SetComparison(time, time, series);
+        }
+
+        public void SetComparison(double[] time, double[] cursorTime, PlotSeries[] series)
+        {
+            SetData(time, cursorTime, series, null, null, null, false, false);
+        }
+
+        public void SetAnalysis(double[] time, double[] first, string name, double[] second, string other, bool match)
+        {
+            var series = first == null ? new PlotSeries[0] : new[] {new PlotSeries(time, first, Palette.Cyan)};
+            SetData(time, time, series, name, second, other, match, true);
+        }
+
+        private void SetData(double[] time, double[] cursorTime, PlotSeries[] series, string name, double[] second, string other, bool match, bool dual)
         {
             EndPan();
             verticalPinned = false;
-            this.time = time; this.first = first; this.second = second;
-            leftName = name; rightName = other; this.match = match; this.dual = dual; this.summary = summary;
-            fullLeft = SeriesBounds(first);
+            this.time = time; this.cursorTime = cursorTime; leftSeries = series; this.second = second;
+            leftName = name; rightName = other; this.match = match; this.dual = dual;
+            fullLeft = SeriesBounds(series.Length == 0 ? null : series[0].Values);
+            for (int i = 1; i < series.Length; i++)
+                fullLeft = fullLeft.Union(SeriesBounds(series[i].Values));
             fullRight = SeriesBounds(second);
-            if (match && first != null && second != null)
-                fullLeft = fullRight = new Range(Math.Min(fullLeft.Min, fullRight.Min), Math.Max(fullLeft.Max, fullRight.Max));
+            if (match && series.Length > 0 && second != null)
+                fullLeft = fullRight = fullLeft.Union(fullRight);
             Redraw();
         }
         public void SetRange(int start, int end)
@@ -411,22 +441,33 @@ namespace RobotTraceViewer
                 if (start == 0 && end == time.Length - 1) verticalPinned = false;
                 SetWindow(time[start], time[end]);
             }
-            else { from = to = 0; Redraw(); }
+            else SetWindow(0, 0);
+        }
+
+        private double FullTimeSpan { get { return time[time.Length - 1] - time[0]; } }
+        private bool HasWindow { get { return time != null && windowEnd > windowStart; } }
+
+        public void SetCursorTime(double[] timestamps)
+        {
+            cursorTime = timestamps;
+            Invalidate();
+        }
+
+        public void ResetView()
+        {
+            if (time != null) SetRange(0, time.Length - 1);
         }
 
         public void SetWindow(double start, double end)
         {
             windowStart = start;
             windowEnd = end;
-            int left = Array.BinarySearch(time, start), right = Array.BinarySearch(time, end);
-            from = left >= 0 ? left : Math.Max(0, ~left - 1);
-            to = right >= 0 ? right : Math.Min(time.Length - 1, ~right);
             Redraw();
         }
 
         protected override void DrawBackground(Graphics g)
         {
-            if (time == null || from < 0 || to >= time.Length || from >= to || Width < 130 || Height < 47) return;
+            if (!HasWindow || Width < 130 || Height < 47) return;
             var plot = Plot;
             Range a, b;
             GetDisplayRanges(out a, out b);
@@ -438,7 +479,7 @@ namespace RobotTraceViewer
                     double fraction = (double)i / divisions;
                     float y = plot.Top + (float)(plot.Height * fraction);
                     g.DrawLine(pen, plot.Left, y, plot.Right, y);
-                    if (first != null) TextAt(g, Palette.Number(a.At(1 - fraction)), Palette.Muted, 1, y - Font.Height / 2f);
+                    if (leftSeries.Length > 0) TextAt(g, Palette.Number(a.At(1 - fraction)), Palette.Muted, 1, y - Font.Height / 2f);
                     if (second != null) TextAt(g, Palette.Number(b.At(1 - fraction)), Palette.Orange, plot.Right + 3, y - Font.Height / 2f);
                 }
                 double rough = (windowEnd - windowStart) / 5;
@@ -459,7 +500,7 @@ namespace RobotTraceViewer
                 }
                 g.DrawRectangle(pen, plot);
             }
-            if (dual) TextAt(g, (leftName ?? "") + (first == null && second == null ? "  —" : ""), Palette.Cyan, plot.Left, 2);
+            if (dual) TextAt(g, (leftName ?? "") + (leftSeries.Length == 0 && second == null ? "  —" : ""), Palette.Cyan, plot.Left, 2);
             if (second != null)
             {
                 float x = Math.Max(plot.Left, plot.Right - g.MeasureString(rightName, Font).Width);
@@ -467,8 +508,9 @@ namespace RobotTraceViewer
             }
             GraphicsState state = g.Save();
             g.SetClip(plot);
-            DrawSeries(g, plot, first, a, Palette.Cyan);
-            DrawSeries(g, plot, second, b, Palette.Orange);
+            foreach (var series in leftSeries)
+                DrawSeries(g, plot, series.Time, series.Values, a, series.Color);
+            DrawSeries(g, plot, time, second, b, Palette.Orange);
             g.Restore(state);
         }
 
@@ -478,24 +520,30 @@ namespace RobotTraceViewer
             right = fullRight;
             double span = windowEnd - windowStart;
             // Use the same fractional span on X and Y so the full-view shape is preserved.
-            double ratio = span / (time[time.Length - 1] - time[0]);
+            double ratio = span / FullTimeSpan;
             if (!(ratio > 0 && ratio < 1)) return;
             if (verticalPinned)
             {
-                if (first != null) left = fullLeft.ZoomedAt(ratio, manualLeft);
-                if (second != null) right = match && first != null ? left : fullRight.ZoomedAt(ratio, manualRight);
+                if (leftSeries.Length > 0) left = fullLeft.ZoomedAt(ratio, manualLeft);
+                if (second != null) right = match && leftSeries.Length > 0 ? left : fullRight.ZoomedAt(ratio, manualRight);
                 return;
             }
             double center = windowStart + span * 0.5;
-            int index = Array.BinarySearch(time, from, to - from + 1, center);
-            if (first != null) left = fullLeft.Zoomed(ratio, CenterValue(first, index, center));
+            double low = double.PositiveInfinity, high = double.NegativeInfinity;
+            foreach (var series in leftSeries)
+            {
+                if (center < series.Time[0] || center > series.Time[series.Time.Length - 1]) continue;
+                double value = CenterValue(series.Time, series.Values, center);
+                low = Math.Min(low, value); high = Math.Max(high, value);
+            }
+            if (low <= high) left = fullLeft.Zoomed(ratio, low * 0.5 + high * 0.5);
             if (second != null)
-                right = match && first != null ? left : fullRight.Zoomed(ratio, CenterValue(second, index, center));
+                right = match && leftSeries.Length > 0 ? left : fullRight.Zoomed(ratio, CenterValue(time, second, center));
         }
 
         public void PinVerticalRange()
         {
-            if (verticalPinned || time == null || from >= to) return;
+            if (verticalPinned || !HasWindow) return;
             GetVerticalCenters(out manualLeft, out manualRight);
             verticalPinned = true;
         }
@@ -508,14 +556,18 @@ namespace RobotTraceViewer
             rightCenter = fullRight.Fraction(right.At(0.5));
         }
 
-        private double CenterValue(double[] values, int index, double center)
+        private static double CenterValue(double[] timestamps, double[] values, double center)
         {
-            return index >= 0 ? values[index] : Interpolate(values, ~index - 1, center);
+            int index = Array.BinarySearch(timestamps, center);
+            return index >= 0 ? values[index] : Interpolate(timestamps, values, ~index - 1, center);
         }
 
-        private void DrawSeries(Graphics g, Rectangle box, double[] values, Range range, Color color)
+        private void DrawSeries(Graphics g, Rectangle box, double[] timestamps, double[] values, Range range, Color color)
         {
-            if (values == null) return;
+            if (values == null || windowEnd <= timestamps[0] || windowStart >= timestamps[timestamps.Length - 1]) return;
+            int left = Array.BinarySearch(timestamps, windowStart), right = Array.BinarySearch(timestamps, windowEnd);
+            int from = left >= 0 ? left : Math.Max(0, ~left - 1);
+            int to = right >= 0 ? right : Math.Min(timestamps.Length - 1, ~right);
             using (var pen = new Pen(color, 1.25f))
             {
                 int next = from;
@@ -525,12 +577,12 @@ namespace RobotTraceViewer
                 // Aggregate each screen column into a min/max span so narrow peaks survive.
                 while (next <= to)
                 {
-                    int x = Pixel(box, next);
-                    double head = VisibleValue(values, next), tail = head, low = head, high = head;
+                    int x = Pixel(box, timestamps[next]);
+                    double head = VisibleValue(timestamps, values, next), tail = head, low = head, high = head;
                     next++;
-                    while (next <= to && Pixel(box, next) == x)
+                    while (next <= to && Pixel(box, timestamps[next]) == x)
                     {
-                        tail = VisibleValue(values, next++);
+                        tail = VisibleValue(timestamps, values, next++);
                         low = Math.Min(low, tail); high = Math.Max(high, tail);
                     }
                     if (hasPrevious) DrawClippedLine(g, pen, box, previousX, previousY, x, range.Pixel(box, head));
@@ -560,9 +612,9 @@ namespace RobotTraceViewer
             g.DrawLine(pen, x0, (float)y0, x1, (float)y1);
         }
 
-        private int Pixel(Rectangle box, int index)
+        private int Pixel(Rectangle box, double timestamp)
         {
-            return (int)TimePixel(box, Math.Max(windowStart, Math.Min(windowEnd, time[index])));
+            return (int)TimePixel(box, Math.Max(windowStart, Math.Min(windowEnd, timestamp)));
         }
 
         private float TimePixel(Rectangle box, double timestamp)
@@ -570,16 +622,16 @@ namespace RobotTraceViewer
             return box.Left + (float)((timestamp - windowStart) / (windowEnd - windowStart) * (box.Width - 1));
         }
 
-        private double VisibleValue(double[] values, int index)
+        private double VisibleValue(double[] timestamps, double[] values, int index)
         {
-            if (index == from && time[index] < windowStart) return Interpolate(values, from, windowStart);
-            if (index == to && time[index] > windowEnd) return Interpolate(values, to - 1, windowEnd);
+            if (timestamps[index] < windowStart) return Interpolate(timestamps, values, index, windowStart);
+            if (timestamps[index] > windowEnd) return Interpolate(timestamps, values, index - 1, windowEnd);
             return values[index];
         }
 
-        private double Interpolate(double[] values, int left, double timestamp)
+        private static double Interpolate(double[] timestamps, double[] values, int left, double timestamp)
         {
-            double fraction = (timestamp - time[left]) / (time[left + 1] - time[left]);
+            double fraction = (timestamp - timestamps[left]) / (timestamps[left + 1] - timestamps[left]);
             return values[left] * (1 - fraction) + values[left + 1] * fraction;
         }
 
@@ -600,6 +652,7 @@ namespace RobotTraceViewer
         {
             public readonly double Min, Max;
             public Range(double min, double max) { Min = min; Max = max; }
+            public Range Union(Range other) { return new Range(Math.Min(Min, other.Min), Math.Max(Max, other.Max)); }
             public double At(double fraction) { return Min * (1 - fraction) + Max * fraction; }
             public Range Zoomed(double ratio, double value)
             {
@@ -627,28 +680,36 @@ namespace RobotTraceViewer
 
         protected override void DrawSelection(Graphics g)
         {
-            if (time == null || from >= to || Index < from || Index > to || Width < 130 || Height < 47
-                || time[Index] < windowStart || time[Index] > windowEnd) return;
+            if (!HasWindow || cursorTime == null || Index < 0 || Index >= cursorTime.Length || Width < 130 || Height < 47
+                || cursorTime[Index] < windowStart || cursorTime[Index] > windowEnd) return;
             var box = Plot;
-            float x = TimePixel(box, time[Index]);
+            float x = TimePixel(box, cursorTime[Index]);
             using (var pen = new Pen(Palette.Cursor))
                 g.DrawLine(pen, x, box.Top, x, box.Bottom);
         }
 
-        private int SelectX(int x)
+        private double TimeAtX(int x)
         {
             var box = Plot;
             double fraction = Math.Max(0, Math.Min(1, (double)(x - box.Left) / Math.Max(1, box.Width - 1)));
-            return Course.NearestTime(time, windowStart + (windowEnd - windowStart) * fraction);
+            return windowStart + (windowEnd - windowStart) * fraction;
+        }
+
+        private void SelectX(int x)
+        {
+            if (cursorTime == null || RowSelected == null) return;
+            double selected = TimeAtX(x);
+            if (selected >= cursorTime[0] && selected <= cursorTime[cursorTime.Length - 1])
+                RowSelected(Course.NearestTime(cursorTime, selected));
         }
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (time == null || from >= to) return;
+            if (!HasWindow) return;
             if (e.Button == MouseButtons.Middle)
             {
                 double span = windowEnd - windowStart;
-                if (!Plot.Contains(e.Location) || span >= time[time.Length - 1] - time[0]) return;
+                if (!Plot.Contains(e.Location) || span >= FullTimeSpan) return;
                 if (PanStarted != null) PanStarted();
                 panOrigin = e.Location;
                 panWindowStart = windowStart;
@@ -660,8 +721,7 @@ namespace RobotTraceViewer
                 return;
             }
             if (e.Button == MouseButtons.Right && Zoomed != null) Zoomed(-1, 0);
-            else if (e.Button == MouseButtons.Left && Plot.Contains(e.Location) && RowSelected != null)
-                RowSelected(SelectX(e.X));
+            else if (e.Button == MouseButtons.Left && Plot.Contains(e.Location)) SelectX(e.X);
         }
         protected override void OnMouseMove(MouseEventArgs e)
         {
@@ -672,7 +732,7 @@ namespace RobotTraceViewer
                 var plot = Plot;
                 double dx = (e.X - panOrigin.X) / (double)Math.Max(1, plot.Width - 1);
                 double dy = (e.Y - panOrigin.Y) / (double)Math.Max(1, plot.Height - 1);
-                double ratio = panSpan / (time[time.Length - 1] - time[0]);
+                double ratio = panSpan / FullTimeSpan;
                 double half = ratio * 0.5;
                 manualLeft = Math.Max(half, Math.Min(1 - half, panLeft + dy * ratio));
                 manualRight = Math.Max(half, Math.Min(1 - half, panRight + dy * ratio));
@@ -681,8 +741,7 @@ namespace RobotTraceViewer
                 Redraw();
                 return;
             }
-            if (time != null && from < to && e.Button == MouseButtons.Left && Plot.Contains(e.Location) && RowSelected != null)
-                RowSelected(SelectX(e.X));
+            if (HasWindow && e.Button == MouseButtons.Left && Plot.Contains(e.Location)) SelectX(e.X);
         }
         protected override void OnMouseUp(MouseEventArgs e)
         {
@@ -703,8 +762,8 @@ namespace RobotTraceViewer
         }
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            if (panning || time == null || from >= to) return;
-            if ((ModifierKeys & Keys.Control) != 0 && Zoomed != null) Zoomed(SelectX(e.X), Math.Sign(e.Delta));
+            if (panning || !HasWindow) return;
+            if ((ModifierKeys & Keys.Control) != 0 && Zoomed != null) Zoomed(TimeAtX(e.X), Math.Sign(e.Delta));
             else if (RowStepped != null) RowStepped(-3 * Math.Sign(e.Delta));
         }
     }
