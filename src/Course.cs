@@ -158,6 +158,7 @@ namespace RobotTraceViewer
         public readonly double[] Time, Speed, Distance, X, Y;
         public readonly string TimeEquation, SpeedEquation, AngularSource;
         public readonly bool UsesRecordedAngle;
+        private const string CorrectedX = "xCorrected", CorrectedY = "yCorrected";
 
         private Course(double[] time, double[] speed, double[] distance, double[] x, double[] y,
             string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle)
@@ -169,13 +170,42 @@ namespace RobotTraceViewer
             AngularSource = usesRecordedAngle ? RecordedAngleColumn : gyroEquation;
         }
 
+        public static bool HasCorrected(LogData log) { return log.Has(CorrectedX) && log.Has(CorrectedY); }
+
+        // 機体がPATH系走行で追従した計画経路の、各行に対応する点。記録がなければfalse。
+        public static bool ReadPlan(LogData log, double rotationDegrees, out double[] x, out double[] y)
+        {
+            x = y = null;
+            double[] sourceX = log.Column("pathPlanX_mm"), sourceY = log.Column("pathPlanY_mm");
+            if (sourceX == null || sourceY == null) return false;
+            // 停止後の座標の書き込みが済んでいないログは、全行が0になる。
+            bool recorded = false;
+            for (int i = 0; i < sourceX.Length && !recorded; i++) recorded = sourceX[i] != 0 || sourceY[i] != 0;
+            if (!recorded || sourceX.Length < 2) return false;
+            x = new double[sourceX.Length];
+            y = new double[sourceY.Length];
+            Rotate(sourceX, sourceY, rotationDegrees * Math.PI / 180.0, x, y);
+            return true;
+        }
+
+        // ログの座標（右X・前方Y、mm）を、表示の向きへ回す。
+        private static void Rotate(double[] sourceX, double[] sourceY, double rotation, double[] x, double[] y)
+        {
+            double cos = Math.Cos(rotation), sin = Math.Sin(rotation);
+            for (int i = 0; i < x.Length; i++)
+            {
+                x[i] = sourceX[i] * cos + sourceY[i] * sin;
+                y[i] = sourceY[i] * cos - sourceX[i] * sin;
+            }
+        }
+
         public static bool Finite(double value) { return !double.IsInfinity(value) && !double.IsNaN(value); }
         public static bool IsAuto(string equation)
         {
             return string.IsNullOrWhiteSpace(equation) || string.Equals(equation.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees)
+        public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees, bool allowCorrected = true)
         {
             string gyroEquation = IsAuto(settings.Gyro) ? "gyroVal_Z" : settings.Gyro;
             bool diff = settings.Diff, radians = settings.Radians;
@@ -229,6 +259,8 @@ namespace RobotTraceViewer
                 x[i] = px; y[i] = py;
                 oldHeading = heading; oldDistance = distance[i];
             }
+            if (allowCorrected && settings.ShowCorrected && HasCorrected(log))
+                Rotate(log.Column(CorrectedX), log.Column(CorrectedY), rotation, x, y);
             return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null);
         }
 

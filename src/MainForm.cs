@@ -48,6 +48,11 @@ namespace RobotTraceViewer
         private readonly CoursePlot coursePlot = new CoursePlot();
         private readonly CheckBox showPrimary = Check("一次走行");
         private readonly CheckBox showWhiteLine = Check("復元白線");
+        private readonly CheckBox showCorrected = Check("補正後");
+        private readonly CheckBox showPlan = Check("計画");
+        private readonly CheckBox showError = Check("横ずれ");
+        private readonly ToolTip courseTip = new ToolTip();
+        private double[] pathError;
         private readonly Label primaryWarning = Label("", Palette.Orange);
         private PrimaryOverlay primary;
         private readonly TimePlot analysisPlot = new TimePlot();
@@ -225,8 +230,11 @@ namespace RobotTraceViewer
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
-            var header = Table(5, 1);
+            var header = Table(8, 1);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -256,7 +264,43 @@ namespace RobotTraceViewer
                 coursePlot.ShowLine(showWhiteLine.Checked);
             };
             header.Controls.Add(showWhiteLine, 3, 0);
-            header.Controls.Add(rotate, 4, 0);
+            showCorrected.Visible = false;
+            showCorrected.Anchor = AnchorStyles.Left;
+            showCorrected.CheckedChanged += async (s, e) => {
+                if (updating) return;
+                if (busy)
+                {
+                    // 読込中は切り替えず、チェックを元へ戻す。
+                    updating = true;
+                    showCorrected.Checked = settings.ShowCorrected;
+                    updating = false;
+                    return;
+                }
+                settings.ShowCorrected = showCorrected.Checked;
+                await UpdateCourse(settings, rotation);
+            };
+            header.Controls.Add(showCorrected, 4, 0);
+            showPlan.Visible = false;
+            showPlan.Anchor = AnchorStyles.Left;
+            showPlan.ForeColor = Palette.Plan;
+            showPlan.CheckedChanged += (s, e) => {
+                if (updating) return;
+                settings.ShowPlan = showPlan.Checked;
+                coursePlot.ShowPlan(showPlan.Checked);
+            };
+            header.Controls.Add(showPlan, 5, 0);
+            showError.Visible = false;
+            showError.Anchor = AnchorStyles.Left;
+            showError.CheckedChanged += (s, e) => {
+                if (updating) return;
+                settings.ShowError = showError.Checked;
+                coursePlot.ShowError(showError.Checked);
+            };
+            header.Controls.Add(showError, 6, 0);
+            courseTip.SetToolTip(showCorrected, "CSV変換時に周回のずれを補正した軌跡を表示します");
+            courseTip.SetToolTip(showPlan, "機体が追従しようとした計画経路を赤線で重ねます");
+            courseTip.SetToolTip(showError, "計画経路からの横ずれを、選択中の周だけ10倍の長さの矢印で示します");
+            header.Controls.Add(rotate, 7, 0);
             table.Controls.Add(header, 0, 0);
 
             coursePlot.Dock = DockStyle.Fill;
@@ -1093,6 +1137,13 @@ namespace RobotTraceViewer
                 primary = data == null ? null : data.Primary;
                 var line = data == null ? null : data.Line;
                 bool ready = line != null && line.Error == null;
+                showCorrected.Visible = log != null && Course.HasCorrected(log);
+                showCorrected.Checked = settings.ShowCorrected;
+                showPlan.Visible = data != null && data.PlanX != null;
+                showPlan.Checked = settings.ShowPlan;
+                pathError = data == null || data.PlanX == null ? null : log.Column("pathErrorY_mm");
+                showError.Visible = pathError != null;
+                showError.Checked = settings.ShowError;
                 showWhiteLine.Visible = ready;
                 showWhiteLine.Checked = ready && settings.ShowWhiteLine;
                 if (ready)
@@ -1127,6 +1178,12 @@ namespace RobotTraceViewer
                     if (settings.FlagEnabled[i]) flags[i] = log.Column(settings.Flags[i]);
             coursePlot.SetData(course, data == null ? null : data.ShortcutX, data == null ? null : data.ShortcutY, flags, settings.Reverse);
             coursePlot.SetLine(data == null ? null : data.Line, rotation, showWhiteLine.Checked);
+            coursePlot.SetPlan(data == null ? null : data.PlanX, data == null ? null : data.PlanY, showPlan.Checked);
+            double lap = 0;
+            string lapText;
+            if (log != null && log.Meta.TryGetValue("pathLoopPeriod_mm", out lapText) &&
+                (!double.TryParse(lapText, NumberStyles.Float, CultureInfo.InvariantCulture, out lap) || !Course.Finite(lap) || lap < 1000)) lap = 0;
+            coursePlot.SetError(pathError, lap, showError.Checked);
             coursePlot.SetPrimary(showPrimary.Checked ? primary : null);
             sensor.SetData(log, course);
             if (Comparing)
@@ -1262,6 +1319,9 @@ namespace RobotTraceViewer
             slider.MoveTo(row);
             position.Text = string.Format(CultureInfo.InvariantCulture, "{0:F3} s  |  行 {1:N0}/{2:N0}  |  {3:F3} m/s  |  {4:F1} mm",
                 course.Time[row], row + 1, course.Time.Length, course.Speed[row] / 1000, course.Distance[row]);
+            if (pathError != null)
+                position.Text += string.Format(CultureInfo.InvariantCulture, "  |  横ずれ {0}{1:F1} mm",
+                    pathError[row] < 0 ? "左 " : "右 ", Math.Abs(pathError[row]));
             coursePlot.SetIndex(row);
             foreach (var p in plots) p.SetIndex(row);
             analysisPlot.SetIndex(row);
@@ -1353,7 +1413,7 @@ namespace RobotTraceViewer
                 Gyro = gyroFormula.Text.Trim(), Diff = diff.Checked, Radians = radians.Checked, Reverse = reverse.Checked,
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
                 Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
-                ShowWhiteLine = settings.ShowWhiteLine, Graphs = settings.Graphs
+                ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
             };
             for (int i = 0; i < 3; i++)
             {
@@ -1605,11 +1665,12 @@ namespace RobotTraceViewer
         public readonly Course Course;
         public readonly PrimaryOverlay Primary;
         public readonly WhiteLine Line;
-        public readonly double[] Left, Right, ShortcutX, ShortcutY;
+        public readonly double[] Left, Right, ShortcutX, ShortcutY, PlanX, PlanY;
         public RenderData(LogData log, ViewerSettings settings, double rotation)
         {
             Log = log;
             Course = Course.Build(log, settings, rotation);
+            Course.ReadPlan(log, rotation, out PlanX, out PlanY);
             Primary = PrimaryOverlay.Read(log, settings, rotation);
             Line = Primary == null ? WhiteLine.Build(log) : Primary.Line;
             Left = settings.Analysis[0].Apply(log);
@@ -1665,7 +1726,8 @@ namespace RobotTraceViewer
                     throw new FormatException("参照番号に一致する一次走行ログではありません。");
                 if (source.Meta.ContainsKey("logExpectedRows") && ReadNumber(source, "logExpectedRows") != source.Count)
                     throw new FormatException("一次走行の記録行数が一致しません。");
-                return new PrimaryOverlay(id, Course.Build(source, settings, rotation), null, WhiteLine.Build(source));
+                // 選択中のログに補正列がなければ、一次も補正前で重ねて条件をそろえる。
+                return new PrimaryOverlay(id, Course.Build(source, settings, rotation, Course.HasCorrected(log)), null, WhiteLine.Build(source));
             }
             catch (Exception error)
             {

@@ -14,6 +14,9 @@ namespace RobotTraceViewer
         public bool GraphClick = true;
         public bool ShowPrimary = true;
         public bool ShowWhiteLine = true;
+        public bool ShowCorrected = true;
+        public bool ShowPlan = true;
+        public bool ShowError = true;
         public int ShortcutWindow = 15;
         public double Scale = 1;
         private static readonly string[] GraphKeys = {"graphSpeed", "graphYaw"};
@@ -53,6 +56,9 @@ namespace RobotTraceViewer
             settings.Shortcut = Boolean(fields, "plotSwitch", false);
             settings.ShowPrimary = Boolean(fields, "showPrimary", true);
             settings.ShowWhiteLine = Boolean(fields, "showWhiteLine", true);
+            settings.ShowCorrected = Boolean(fields, "showCorrected", true);
+            settings.ShowPlan = Boolean(fields, "showPlan", true);
+            settings.ShowError = Boolean(fields, "showError", true);
             settings.Match = Boolean(fields, "ylimMatch", false);
             settings.GraphClick = Boolean(fields, "graphClick", true);
             settings.ShortcutWindow = Integer(fields, "windowSlider", settings.ShortcutWindow, 1, 50);
@@ -100,6 +106,9 @@ namespace RobotTraceViewer
                     Put(w, "switchDirection", Reverse ? "CCW" : "CW");
                     Put(w, "showPrimary", State(ShowPrimary));
                     Put(w, "showWhiteLine", State(ShowWhiteLine));
+                    Put(w, "showCorrected", State(ShowCorrected));
+                    Put(w, "showPlan", State(ShowPlan));
+                    Put(w, "showError", State(ShowError));
                     Put(w, "graphClick", State(GraphClick)); Put(w, "ylimMatch", On(Match)); Put(w, "plotSwitch", On(Shortcut));
                     Put(w, "windowSlider", ShortcutWindow.ToString(CultureInfo.InvariantCulture));
                     Put(w, "gyroScale", Scale.ToString("R", CultureInfo.InvariantCulture));

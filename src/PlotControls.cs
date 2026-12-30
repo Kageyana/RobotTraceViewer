@@ -17,6 +17,7 @@ namespace RobotTraceViewer
         public static readonly Color Muted = Color.FromArgb(165, 184, 203);
         public static readonly Color Cyan = Color.FromArgb(78, 221, 224);
         public static readonly Color Primary = Color.FromArgb(205, 164, 255);
+        public static readonly Color Plan = Color.FromArgb(255, 82, 82);
         public static readonly Color Orange = Color.FromArgb(255, 178, 103);
         public static readonly Color Cursor = Color.FromArgb(255, 113, 155);
 
@@ -99,7 +100,12 @@ namespace RobotTraceViewer
         private PrimaryOverlay primary;
         private WhiteLine line;
         private WhiteLine.Vec[] linePoints;
-        private bool showLine;
+        private const double ErrorZoom = 10; // 横ずれの矢印の倍率。ログ同士を同じ長さで比べるため固定する。
+        private const float ArrowSpacing = 14; // 矢印の間隔[画素]
+        private bool showLine, showPlan, showError;
+        private double[] error, planArc;
+        private double lapLength;
+        private double[] planX, planY;
         private double[] shortcutX, shortcutY;
         private double[][] flags;
         private bool reverse;
@@ -133,6 +139,104 @@ namespace RobotTraceViewer
         public void ShowLine(bool visible)
         {
             showLine = visible && linePoints != null;
+            Redraw();
+        }
+
+        // 計画経路からの横ずれ[mm]。進行方向の右が正。lap: 計画経路の1周の長さ[mm]（不明なら0）。
+        public void SetError(double[] values, double lap, bool visible)
+        {
+            error = planX == null ? null : values;
+            lapLength = lap;
+            planArc = null;
+            if (error != null)
+            {
+                planArc = new double[planX.Length];
+                for (int i = 1; i < planArc.Length; i++)
+                {
+                    double dx = planX[i] - planX[i - 1], dy = planY[i] - planY[i - 1];
+                    planArc[i] = planArc[i - 1] + Math.Sqrt(dx * dx + dy * dy);
+                }
+            }
+            ShowError(visible);
+        }
+
+        public void ShowError(bool visible)
+        {
+            showError = visible && error != null;
+            Redraw();
+        }
+
+        private void DrawPlan(Graphics g)
+        {
+            var points = new PointF[planX.Length];
+            for (int i = 0; i < points.Length; i++) points[i] = PointAt(reverse ? -planX[i] : planX[i], planY[i]);
+            using (var pen = new Pen(Palette.Plan, 1.4f))
+            {
+                pen.LineJoin = LineJoin.Round;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.DrawLines(pen, points);
+                g.SmoothingMode = SmoothingMode.None;
+            }
+        }
+
+        private int LapAt(int i) { return lapLength > 0 ? (int)(planArc[i] / lapLength) : 0; }
+
+        // 計画経路の接線に直角な向きへ、横ずれを拡大した矢印の先。向きが決まらない行はfalse。
+        private bool ArrowTip(int i, out double x, out double y)
+        {
+            int a = Math.Max(0, i - 6), b = Math.Min(planX.Length - 1, i + 6);
+            double tx = planX[b] - planX[a], ty = planY[b] - planY[a], norm = Math.Sqrt(tx * tx + ty * ty);
+            double length = norm < 1 ? 0 : error[i] * ErrorZoom / norm;
+            x = planX[i] + ty * length; y = planY[i] - tx * length;
+            return norm >= 1;
+        }
+
+        // 選択中の行を含む周の横ずれを、計画経路から機体のある側へ向けた矢印で描く。
+        private void DrawErrorArrows(Graphics g)
+        {
+            int lap = LapAt(Index);
+            double spacing = ArrowSpacing / scale, next = double.NegativeInfinity;
+            using (var pen = new Pen(Palette.Text, 1.5f))
+            using (var brush = new SolidBrush(Palette.Text))
+            {
+                for (int i = 0; i < planX.Length; i++)
+                {
+                    if (LapAt(i) != lap || planArc[i] < next) continue;
+                    double x, y;
+                    if (!ArrowTip(i, out x, out y)) continue;
+                    next = planArc[i] + spacing;
+                    DrawArrow(g, pen, brush, PointAt(reverse ? -planX[i] : planX[i], planY[i]), PointAt(reverse ? -x : x, y));
+                }
+                // 矢印の長さの見本と、表示中の周。
+                float sample = (float)(10 * ErrorZoom * scale), right = Width - 24, top = 24;
+                int laps = LapAt(planX.Length - 1) + 1;
+                string text = "横ずれ 10 mm" + (laps > 1 ? "　" + (lap + 1) + " / " + laps + " 周目" : "");
+                float textX = right - g.MeasureString(text, Font).Width;
+                TextAt(g, text, Palette.Text, textX, top - Font.Height / 2f);
+                DrawArrow(g, pen, brush, new PointF(textX - sample - 4, top), new PointF(textX - 4, top));
+            }
+        }
+
+        private static void DrawArrow(Graphics g, Pen pen, Brush brush, PointF from, PointF to)
+        {
+            float dx = to.X - from.X, dy = to.Y - from.Y, length = (float)Math.Sqrt(dx * dx + dy * dy);
+            if (length < 1) return;
+            dx /= length; dy /= length;
+            float head = Math.Min(6, length * 0.6f), wide = head * 0.45f;
+            var neck = new PointF(to.X - dx * head, to.Y - dy * head);
+            g.DrawLine(pen, from, neck);
+            g.FillPolygon(brush, new[] {to, new PointF(neck.X - dy * wide, neck.Y + dx * wide), new PointF(neck.X + dy * wide, neck.Y - dx * wide)});
+        }
+
+        public void SetPlan(double[] x, double[] y, bool visible)
+        {
+            planX = x; planY = y;
+            ShowPlan(visible);
+        }
+
+        public void ShowPlan(bool visible)
+        {
+            showPlan = visible && planX != null;
             Redraw();
         }
 
@@ -200,6 +304,23 @@ namespace RobotTraceViewer
                     double x = reverse ? -p.X : p.X;
                     minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
                     minY = Math.Min(minY, p.Y); maxY = Math.Max(maxY, p.Y);
+                }
+            if (showPlan)
+                for (int i = 0; i < planX.Length; i++)
+                {
+                    double x = reverse ? -planX[i] : planX[i];
+                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, planY[i]); maxY = Math.Max(maxY, planY[i]);
+                }
+            if (showError)
+                // 周を切り替えても縮尺が変わらないよう、全周の矢印の先を含める。余白は後で足す200 mmの半分から取る。
+                for (int i = 0; i < planX.Length; i++)
+                {
+                    double x, y;
+                    if (!ArrowTip(i, out x, out y)) continue;
+                    if (reverse) x = -x;
+                    minX = Math.Min(minX, x + 80); maxX = Math.Max(maxX, x - 80);
+                    minY = Math.Min(minY, y + 80); maxY = Math.Max(maxY, y - 80);
                 }
             double dx = Math.Max(200, maxX - minX + 200), dy = Math.Max(200, maxY - minY + 200);
             minX = minX / 2 + maxX / 2 - dx / 2;
@@ -274,6 +395,7 @@ namespace RobotTraceViewer
                     g.SmoothingMode = SmoothingMode.None;
                 }
             }
+            if (showPlan) DrawPlan(g);
             if (flags != null)
                 for (int f = 0; f < flags.Length; f++)
                 {
@@ -394,6 +516,7 @@ namespace RobotTraceViewer
         protected override void DrawSelection(Graphics g)
         {
             if (course == null || Index < 0 || Index >= course.Time.Length || !(scale > 0)) return;
+            if (showError) DrawErrorArrows(g);
             var p = PointAt(X(Index), course.Y[Index]);
             using (var brush = new SolidBrush(Palette.Cursor)) g.FillEllipse(brush, p.X - 5, p.Y - 5, 10, 10);
             using (var pen = new Pen(Palette.Text)) g.DrawEllipse(pen, p.X - 5, p.Y - 5, 10, 10);
