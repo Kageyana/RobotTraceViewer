@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -51,7 +52,8 @@ namespace RobotTraceViewer
         private readonly CheckBox showCorrected = Check("補正後");
         private readonly CheckBox showPlan = Check("計画");
         private readonly CheckBox showError = Check("横ずれ");
-        private readonly ToolTip courseTip = new ToolTip();
+        private readonly ToolTip toolTip = new ToolTip();
+        private readonly ToolTip copyTip = new ToolTip();
         private double[] pathError;
         private readonly Label primaryWarning = Label("", Palette.Orange);
         private PrimaryOverlay primary;
@@ -72,7 +74,12 @@ namespace RobotTraceViewer
         private readonly Label loaded = Label("ログ未選択", Palette.Text);
         private readonly Label position = Label("—", Palette.Text);
         private readonly Label runTime = Label("走行タイム  —", Palette.Text);
-        private readonly Label folderText = Label("", Palette.Muted);
+        private readonly LinkLabel folderText = new FolderPathLink {
+            Dock = DockStyle.Fill, AutoSize = false, AutoEllipsis = true, UseMnemonic = false,
+            TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(4), Enabled = false,
+            LinkColor = Palette.Cyan, ActiveLinkColor = Palette.Text, LinkBehavior = LinkBehavior.HoverUnderline,
+            AccessibleDescription = "Enter キーでログフォルダのパスをコピーします。"
+        };
         private readonly TextBox metadata = Output();
         private readonly TextBox console = Output();
         private readonly FormulaBox timeFormula = Input();
@@ -157,6 +164,8 @@ namespace RobotTraceViewer
             Disposed += (s, e) => {
                 Application.RemoveMessageFilter(this);
                 scrollTimer.Dispose();
+                toolTip.Dispose();
+                copyTip.Dispose();
             };
             Shown += async (s, e) => await Initialize();
             FormClosing += (s, e) => {
@@ -208,10 +217,24 @@ namespace RobotTraceViewer
             runTime.AutoSize = false;
             runTime.AutoEllipsis = true;
             table.Controls.Add(runTime, 7, 0);
-            folderText.Dock = DockStyle.Fill; folderText.AutoSize = false; folderText.AutoEllipsis = true;
+            folderText.LinkClicked += (s, e) => { if (e.Button == MouseButtons.Left) CopyFolderPath(); };
             table.Controls.Add(folderText, 8, 0);
             UpdateLogNavigation();
             return table;
+        }
+
+        private void CopyFolderPath()
+        {
+            if (folderText.Text.Length == 0) return;
+            copyTip.Hide(folderText);
+            try { Clipboard.SetText(folderText.Text, TextDataFormat.UnicodeText); }
+            catch (ExternalException)
+            {
+                Report("パスをコピーできませんでした。もう一度クリックしてください。", true);
+                return;
+            }
+            toolTip.Hide(folderText);
+            copyTip.Show("コピーしました", folderText, 0, folderText.Height, 1000);
         }
 
         private void UpdateLogNavigation()
@@ -297,9 +320,9 @@ namespace RobotTraceViewer
                 coursePlot.ShowError(showError.Checked);
             };
             header.Controls.Add(showError, 6, 0);
-            courseTip.SetToolTip(showCorrected, "CSV変換時に周回のずれを補正した軌跡を表示します");
-            courseTip.SetToolTip(showPlan, "機体が追従しようとした計画経路を赤線で重ねます");
-            courseTip.SetToolTip(showError, "計画経路からの横ずれを、選択中の周だけ10倍の長さの矢印で示します");
+            toolTip.SetToolTip(showCorrected, "CSV変換時に周回のずれを補正した軌跡を表示します");
+            toolTip.SetToolTip(showPlan, "機体が追従しようとした計画経路を赤線で重ねます");
+            toolTip.SetToolTip(showError, "計画経路からの横ずれを、選択中の周だけ10倍の長さの矢印で示します");
             header.Controls.Add(rotate, 7, 0);
             table.Controls.Add(header, 0, 0);
 
@@ -1027,7 +1050,9 @@ namespace RobotTraceViewer
                 bool folderChanged = !SamePath(fullFolder, settings.Folder);
                 settings = candidate;
                 settings.Folder = fullFolder;
-                folderText.Text = settings.Folder;
+                folderText.Text = fullFolder;
+                folderText.Enabled = true;
+                toolTip.SetToolTip(folderText, fullFolder + Environment.NewLine + "クリックしてパスをコピー");
                 items.Clear(); items.AddRange(selection.Item1);
                 UpdateModes(folderChanged, revealChosen ? selection.Item2 : null);
                 UpdateList(selection.Item2);
@@ -1594,6 +1619,26 @@ namespace RobotTraceViewer
             var row = new FlowLayoutPanel {Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty};
             row.Controls.AddRange(controls);
             return row;
+        }
+
+        private sealed class FolderPathLink : LinkLabel
+        {
+            private bool mouseFocused;
+
+            protected override bool ShowFocusCues { get { return !mouseFocused && base.ShowFocusCues; } }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                mouseFocused = true;
+                base.OnMouseDown(e);
+                Invalidate();
+            }
+
+            protected override void OnLostFocus(EventArgs e)
+            {
+                mouseFocused = false;
+                base.OnLostFocus(e);
+            }
         }
 
         private sealed class AnalysisFields
