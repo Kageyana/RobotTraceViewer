@@ -11,9 +11,10 @@ using System.Windows.Forms;
 
 namespace RobotTraceViewer
 {
-    internal sealed class MainForm : Form
+    internal sealed class MainForm : Form, IMessageFilter
     {
         private const int OverlayHeaderHeight = 74;
+        private const int NormalView = -1, CourseView = -2;
         private const string AllModes = "すべての走行モード";
         private static readonly string[] GraphTitles = {"速度", "角速度"};
         private static readonly Color[] SeriesColors = {
@@ -31,7 +32,7 @@ namespace RobotTraceViewer
         private double rangeTimeSpan, visibleStart, scrollTarget;
         private long scrollStamp;
         private readonly Timer scrollTimer = new Timer {Interval = 16};
-        private bool updating, busy, expanded;
+        private bool updating, busy;
         private readonly List<LogItem> items = new List<LogItem>();
         private readonly List<ComparisonRun> comparisonRuns = new List<ComparisonRun>();
         private readonly ToolTip comparisonTips = new ToolTip();
@@ -83,10 +84,8 @@ namespace RobotTraceViewer
         private readonly CheckBox match = Check("左右のY軸範囲を揃える");
         private readonly NumericUpDown window = Number(1, 50, 15);
         private readonly NumericUpDown gyroScale = Number(0.9m, 1.4m, 1);
-        private Button expand;
         private TableLayoutPanel graphTable, analysisTable;
-        private readonly Button[] detailButtons = new Button[GraphTitles.Length + 1];
-        private int detailGraph = -1;
+        private int expandedPane = NormalView;
 
         public MainForm(string file)
         {
@@ -135,7 +134,7 @@ namespace RobotTraceViewer
             split.Controls.Add(tabs, 1, 0);
             BuildGraphs();
             BuildAnalysis();
-            tabs.SelectedIndexChanged += (s, e) => { if (detailGraph >= 0) SetGraphDetail(-1); };
+            tabs.SelectedIndexChanged += (s, e) => { if (expandedPane >= 0) SetExpandedPane(NormalView); };
             Page("パラメータ").Controls.Add(metadata);
             Page("コンソール").Controls.Add(console);
             formulaSuggestions = new FormulaSuggestions(this, () => updating ? null : log, timeFormula, speedFormula, gyroFormula);
@@ -147,7 +146,12 @@ namespace RobotTraceViewer
             root.Controls.Add(status, 0, 3);
 
             scrollTimer.Tick += (s, e) => AdvanceScroll();
-            Disposed += (s, e) => { scrollTimer.Dispose(); comparisonTips.Dispose(); };
+            Application.AddMessageFilter(this);
+            Disposed += (s, e) => {
+                Application.RemoveMessageFilter(this);
+                scrollTimer.Dispose();
+                comparisonTips.Dispose();
+            };
             Shown += async (s, e) => await Initialize();
             FormClosing += (s, e) => {
                 try { settings.Save(settingsPath); }
@@ -220,12 +224,11 @@ namespace RobotTraceViewer
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
-            var header = Table(6, 1);
+            var header = Table(5, 1);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
             loaded.Dock = DockStyle.Fill; loaded.AutoSize = false; loaded.AutoEllipsis = true;
             header.Controls.Add(loaded, 0, 0);
@@ -243,7 +246,6 @@ namespace RobotTraceViewer
             var rotate = Button("90° 回転", async () => {
                 if (course != null && !busy) await UpdateCourse(settings, (rotation + 270) % 360);
             });
-            expand = Button("拡大", ToggleExpand);
             showWhiteLine.Visible = false;
             showWhiteLine.Anchor = AnchorStyles.Left;
             showWhiteLine.ForeColor = Palette.Text;
@@ -254,13 +256,12 @@ namespace RobotTraceViewer
             };
             header.Controls.Add(showWhiteLine, 3, 0);
             header.Controls.Add(rotate, 4, 0);
-            header.Controls.Add(expand, 5, 0);
             table.Controls.Add(header, 0, 0);
 
             coursePlot.Dock = DockStyle.Fill;
             coursePlot.RowSelected += SelectRow;
             coursePlot.RowStepped += Step;
-            coursePlot.Expanded += ToggleExpand;
+            coursePlot.Expanded += () => SetExpandedPane(expandedPane == CourseView ? NormalView : CourseView);
             table.Controls.Add(coursePlot, 0, 1);
             sensor.Dock = DockStyle.Fill;
             sensor.MouseWheel += (s, e) => Step(-3 * Math.Sign(e.Delta));
@@ -315,7 +316,7 @@ namespace RobotTraceViewer
                 graphSelectors[i].AccessibleName = GraphTitles[i] + "の系列を選択";
                 graphSelectors[i].Enabled = false;
                 graphCaptions[i] = Label(GraphTitles[i], Palette.Text);
-                header.Controls.Add(Row(graphCaptions[i], graphSelectors[i], DetailButton(ix)), 0, 0);
+                header.Controls.Add(Row(graphCaptions[i], graphSelectors[i]), 0, 0);
                 var legend = Row();
                 legend.WrapContents = true;
                 legend.AutoScroll = true;
@@ -432,63 +433,47 @@ namespace RobotTraceViewer
             }
             var options = Row(match, Button("解析を適用", async () => await UpdateAnalysis()));
             table.Controls.Add(options, 0, 2);
-            table.Controls.Add(TimeZoomBar(DetailButton(plots.Length)), 0, 3);
+            table.Controls.Add(TimeZoomBar(), 0, 3);
             analysisPlot.Dock = DockStyle.Fill;
             WirePlot(analysisPlot);
             table.Controls.Add(analysisPlot, 0, 4);
             page.Controls.Add(table);
         }
 
-        private FlowLayoutPanel TimeZoomBar(Button detail = null, bool comparisonControls = false)
+        private FlowLayoutPanel TimeZoomBar(bool comparisonControls = false)
         {
-            var more = Button("＋", () => ZoomAtCursor(1, comparisonControls));
-            var less = Button("－", () => ZoomAtCursor(-1, comparisonControls));
-            more.AccessibleName = "時間軸を拡大";
-            less.AccessibleName = "時間軸を縮小";
-            var all = Button("全範囲", () => {
-                if (comparisonControls && Comparing) ZoomComparison(-1, 0);
-                else Zoom(-1, 0);
-            });
-            var caption = Label("時間軸", Palette.Muted);
-            return detail == null ? Row(caption, more, less, all) : Row(caption, more, less, all, detail);
+            return Row(Button("全範囲", () => ResetZoom(comparisonControls)));
         }
 
-        private void ZoomAtCursor(int sign, bool comparisonControls)
+        bool IMessageFilter.PreFilterMessage(ref Message message)
         {
-            if (comparisonControls && Comparing)
-            {
-                var time = ComparisonCursor();
-                double cursor = time == null ? double.NaN : time[row];
-                double centerTime = cursor >= comparisonStart && cursor <= comparisonStart + comparisonSpan
-                    ? cursor : comparisonStart + comparisonSpan / 2;
-                ZoomComparison(centerTime, sign);
-                return;
-            }
-            int center = row >= rangeStart && row <= rangeEnd ? row : rangeStart + (rangeEnd - rangeStart) / 2;
-            Zoom(center, sign);
+            const int mouseWheel = 0x020A, controlKey = 0x0008;
+            long state = message.WParam.ToInt64();
+            if (message.Msg != mouseWheel || (state & controlKey) == 0 || !ContainsFocus) return false;
+
+            // Windows can send the wheel message to the focused control instead of the chart under the pointer.
+            var target = Control.FromChildHandle(message.HWnd);
+            if (target == null || target.FindForm() != this) return false;
+            long location = message.LParam.ToInt64();
+            var screen = new Point(unchecked((short)location), unchecked((short)(location >> 16)));
+            int delta = unchecked((short)(state >> 16));
+            foreach (var plot in plots)
+                if (plot.Visible && plot.ZoomAtPointer(plot.PointToClient(screen), delta)) return true;
+            return analysisPlot.Visible && analysisPlot.ZoomAtPointer(analysisPlot.PointToClient(screen), delta);
         }
 
-        private Button DetailButton(int index)
+        private void SetExpandedPane(int pane)
         {
-            var button = Button("拡大表示", () => SetGraphDetail(detailGraph == index ? -1 : index));
-            button.Padding = new Padding(3, 0, 3, 0);
-            button.Margin = new Padding(3, 0, 3, 0);
-            detailButtons[index] = button;
-            return button;
-        }
-
-        private void SetGraphDetail(int index)
-        {
-            detailGraph = index;
+            expandedPane = pane;
             split.SuspendLayout();
             graphTable.SuspendLayout();
             analysisTable.SuspendLayout();
             try
             {
-                bool single = index >= 0 && index < plots.Length;
+                bool single = pane >= 0 && pane < plots.Length;
                 for (int i = 0; i < plots.Length; i++)
                 {
-                    bool visible = !single || i == index;
+                    bool visible = !single || i == pane;
                     graphTable.GetControlFromPosition(0, 2 * i).Visible = visible;
                     plots[i].Visible = visible;
                     graphTable.RowStyles[2 * i].Height = visible ? (Comparing ? 32 : OverlayHeaderHeight) : 0;
@@ -496,17 +481,18 @@ namespace RobotTraceViewer
                     style.SizeType = visible ? SizeType.Percent : SizeType.Absolute;
                     style.Height = visible ? 100 : 0;
                 }
-                for (int i = 0; i < detailButtons.Length; i++)
-                    detailButtons[i].Text = i == index ? "元に戻す" : "拡大表示";
-                bool analysisDetail = index == plots.Length;
+                bool analysisDetail = pane == plots.Length;
                 for (int i = 0; i < 3; i++)
                 {
                     analysisTable.GetControlFromPosition(0, i).Visible = !analysisDetail;
                     analysisTable.RowStyles[i].Height = analysisDetail ? 0 : (i == 2 ? 38 : 98);
                 }
-                split.GetControlFromPosition(0, 0).Visible = index < 0;
-                split.ColumnStyles[0].Width = index < 0 ? 48 : 0;
-                split.ColumnStyles[1].Width = index < 0 ? 52 : 100;
+                bool courseOnly = pane == CourseView;
+                split.GetControlFromPosition(0, 0).Visible = pane < 0;
+                tabs.Visible = !courseOnly;
+                float courseWidth = courseOnly ? 100 : pane == NormalView ? 48 : 0;
+                split.ColumnStyles[0].Width = courseWidth;
+                split.ColumnStyles[1].Width = 100 - courseWidth;
             }
             finally
             {
@@ -639,10 +625,17 @@ namespace RobotTraceViewer
         {
             plot.RowSelected += i => { if (settings.GraphClick) SelectRow(i); };
             plot.RowStepped += Step;
-            plot.Zoomed += (time, sign) => {
-                if (comparisonControls && Comparing) ZoomComparison(time, sign);
-                else if (course != null) Zoom(time < 0 ? -1 : Course.NearestTime(course.Time, time), sign);
+            plot.ZoomRequested += (start, span) => {
+                if (comparisonControls && Comparing) SetComparisonWindow(start, span);
+                else if (course != null)
+                {
+                    scrollTimer.Stop();
+                    rangeTimeSpan = span;
+                    scrollTarget = start;
+                    SetVisibleWindow(start);
+                }
             };
+            plot.ResetRequested += () => ResetZoom(comparisonControls);
             plot.PanStarted += () => { if (!comparisonControls || !Comparing) StopFollowForPan(); };
             plot.PanRequested += start => {
                 if (comparisonControls && Comparing) SetComparisonWindow(start, comparisonSpan);
@@ -721,7 +714,7 @@ namespace RobotTraceViewer
                     comparisonTime = comparisonRuns.OrderByDescending(run => run.Time[run.Time.Length - 1]).First().Time;
                     comparisonStart = 0;
                     comparisonSpan = comparisonTime[comparisonTime.Length - 1];
-                    if (expanded) ToggleExpand();
+                    if (expandedPane == CourseView) SetExpandedPane(NormalView);
                     tabs.SelectedIndex = 0;
                     UpdateComparisonControls();
                     RefreshComparisonPlots();
@@ -794,7 +787,7 @@ namespace RobotTraceViewer
                     graphCaptions[i].Text = GraphTitles[i] + (Comparing ? (i == 0 ? " (m/s)" : " (°/s)") : "");
                     graphSelectors[i].Visible = graphLegends[i].Visible = !Comparing;
                 }
-                SetGraphDetail(detailGraph);
+                SetExpandedPane(expandedPane);
             }
             finally { body.ResumeLayout(true); }
         }
@@ -831,17 +824,6 @@ namespace RobotTraceViewer
                 plots[graph].SetComparison(comparisonTime, cursorTime, series.ToArray());
                 plots[graph].SetWindow(comparisonStart, comparisonStart + comparisonSpan);
             }
-        }
-
-        private void ZoomComparison(double center, int sign)
-        {
-            double duration = comparisonTime[comparisonTime.Length - 1];
-            double minimum = Math.Min(0.001, duration);
-            double span = sign == 0 ? duration : Math.Min(duration, Math.Max(minimum, comparisonSpan * (sign > 0 ? 0.65 : 1.55)));
-            double fraction = (center - comparisonStart) / comparisonSpan;
-            SetComparisonWindow(center - fraction * span, span);
-            if (span == duration)
-                foreach (var plot in plots) plot.ResetView();
         }
 
         private void SetComparisonWindow(double start, double span)
@@ -919,7 +901,7 @@ namespace RobotTraceViewer
                 Display(selection.Item3, true, settingsChanged);
                 if (selection.Item4 != null) Report(selection.Item4, true);
                 else if (selection.Item2 == null) Report("このフォルダには数字名の走行CSVがありません。", false);
-                else Report(string.Format("{0} 件  |  Ctrl + ホイールで時間軸を拡大  |  右クリックで全体表示", items.Count), false);
+                else Report(string.Format("{0} 件  |  F11で拡大表示  |  右クリックで全体表示", items.Count), false);
             });
         }
 
@@ -1198,36 +1180,64 @@ namespace RobotTraceViewer
         }
 
         private void Step(int step) { SelectRow(row + step); }
-        private void Zoom(int target, int sign)
+        private void ResetZoom(bool comparisonControls)
         {
-            if (course == null) return;
-            int last = course.Time.Length - 1;
-            if (target < 0) { rangeStart = 0; rangeEnd = last; }
-            else
+            if (comparisonControls && Comparing)
             {
-                int width = rangeEnd - rangeStart;
-                double fraction = (double)(target - rangeStart) / Math.Max(1, width);
-                int newWidth = Math.Min(last, Math.Max(1, (int)Math.Round(width * (sign > 0 ? 0.65 : 1.55))));
-                rangeStart = Math.Max(0, Math.Min(last - newWidth, target - (int)Math.Round(newWidth * fraction)));
-                rangeEnd = rangeStart + newWidth;
+                comparisonStart = 0;
+                comparisonSpan = comparisonTime[comparisonTime.Length - 1];
+                foreach (var plot in plots) plot.ResetView();
+                return;
             }
+            if (course == null) return;
+            rangeStart = 0;
+            rangeEnd = course.Time.Length - 1;
             RefreshRange();
         }
 
-        private void ToggleExpand()
+        private void ToggleExpandedPane(Point screen)
         {
-            expanded = !expanded;
-            tabs.Visible = !expanded;
-            split.ColumnStyles[0].Width = expanded ? 100 : 48;
-            split.ColumnStyles[1].Width = expanded ? 0 : 52;
-            expand.Text = expanded ? "元に戻す" : "拡大";
+            SetExpandedPane(expandedPane == NormalView ? PaneAtPointer(screen) : NormalView);
+        }
+
+        private int PaneAtPointer(Point screen)
+        {
+            var coursePane = split.GetControlFromPosition(0, 0);
+            if (PointerIsOver(coursePane, screen)) return CourseView;
+            if (PointerIsOver(analysisTable, screen)) return plots.Length;
+            if (graphTable.Visible)
+            {
+                for (int i = 0; i < plots.Length; i++)
+                {
+                    var header = graphTable.GetControlFromPosition(0, 2 * i);
+                    if (PointerIsOver(plots[i], screen) || PointerIsOver(header, screen)) return i;
+                }
+                if (PointerIsOver(tabs.SelectedTab, screen)) return 0;
+            }
+            if (coursePane.ContainsFocus) return CourseView;
+            if (analysisTable.Visible) return plots.Length;
+            if (!graphTable.Visible) return CourseView;
+            for (int i = 0; i < plots.Length; i++)
+                if (graphTable.GetControlFromPosition(0, 2 * i).ContainsFocus) return i;
+            return 0;
+        }
+
+        private static bool PointerIsOver(Control control, Point screen)
+        {
+            return control.Visible && control.ClientRectangle.Contains(control.PointToClient(screen));
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == Keys.Escape && detailGraph >= 0)
+            if (keyData == Keys.F11)
             {
-                SetGraphDetail(-1);
+                if ((msg.LParam.ToInt64() & (1L << 30)) == 0)
+                    ToggleExpandedPane(Cursor.Position);
+                return true;
+            }
+            if (keyData == Keys.Escape && expandedPane != NormalView)
+            {
+                SetExpandedPane(NormalView);
                 return true;
             }
             var focused = FindFocused(this);

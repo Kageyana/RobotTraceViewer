@@ -389,7 +389,8 @@ namespace RobotTraceViewer
         private double panWindowStart, panSpan, panLeft, panRight, manualLeft, manualRight;
         public event Action<int> RowSelected;
         public event Action<int> RowStepped;
-        public event Action<double, int> Zoomed;
+        public event Action<double, double> ZoomRequested;
+        public event Action ResetRequested;
         public event Action PanStarted;
         public event Action<double> PanRequested;
 
@@ -690,9 +691,41 @@ namespace RobotTraceViewer
 
         private double TimeAtX(int x)
         {
+            return windowStart + (windowEnd - windowStart) * HorizontalFraction(x, Plot);
+        }
+
+        private static double HorizontalFraction(int x, Rectangle box)
+        {
+            return Math.Max(0, Math.Min(1, (double)(x - box.Left) / Math.Max(1, box.Width - 1)));
+        }
+
+        public bool ZoomAtPointer(Point pointer, int delta)
+        {
             var box = Plot;
-            double fraction = Math.Max(0, Math.Min(1, (double)(x - box.Left) / Math.Max(1, box.Width - 1)));
-            return windowStart + (windowEnd - windowStart) * fraction;
+            if (!HasWindow || panning || delta == 0 || !box.Contains(pointer) || ZoomRequested == null) return false;
+            const double wheelDelta = 120;
+            double span = windowEnd - windowStart;
+            double full = FullTimeSpan;
+            double newSpan = Math.Min(full, Math.Max(Math.Min(0.001, full), span * Math.Pow(0.65, delta / wheelDelta)));
+            if (newSpan == span) return true;
+            if (newSpan >= full * (1 - 1e-12))
+            {
+                if (ResetRequested != null) ResetRequested();
+                return true;
+            }
+
+            double xFraction = HorizontalFraction(pointer.X, box);
+            double yFraction = (box.Bottom - 1 - pointer.Y) / (double)Math.Max(1, box.Height - 1);
+            double start = Math.Max(time[0], Math.Min(time[time.Length - 1] - newSpan,
+                windowStart + (span - newSpan) * xFraction));
+            Range left, right;
+            GetDisplayRanges(out left, out right);
+            double centerOffset = (0.5 - yFraction) * (newSpan / full);
+            manualLeft = fullLeft.Fraction(left.At(yFraction)) + centerOffset;
+            manualRight = fullRight.Fraction(right.At(yFraction)) + centerOffset;
+            verticalPinned = true;
+            ZoomRequested(start, newSpan);
+            return true;
         }
 
         private void SelectX(int x)
@@ -720,7 +753,7 @@ namespace RobotTraceViewer
                 Capture = true;
                 return;
             }
-            if (e.Button == MouseButtons.Right && Zoomed != null) Zoomed(-1, 0);
+            if (e.Button == MouseButtons.Right && ResetRequested != null) ResetRequested();
             else if (e.Button == MouseButtons.Left && Plot.Contains(e.Location)) SelectX(e.X);
         }
         protected override void OnMouseMove(MouseEventArgs e)
@@ -763,7 +796,7 @@ namespace RobotTraceViewer
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             if (panning || !HasWindow) return;
-            if ((ModifierKeys & Keys.Control) != 0 && Zoomed != null) Zoomed(TimeAtX(e.X), Math.Sign(e.Delta));
+            if ((ModifierKeys & Keys.Control) != 0) ZoomAtPointer(e.Location, e.Delta);
             else if (RowStepped != null) RowStepped(-3 * Math.Sign(e.Delta));
         }
     }
