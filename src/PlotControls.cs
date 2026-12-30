@@ -157,6 +157,12 @@ namespace RobotTraceViewer
             return colors;
         }
 
+        private static Color SpeedColor(double ratio)
+        {
+            int index = Course.Finite(ratio) ? (int)(ratio * (SpeedColors.Length - 1)) : 0;
+            return SpeedColors[Math.Max(0, Math.Min(SpeedColors.Length - 1, index))];
+        }
+
         private double X(int i) { return reverse ? -course.X[i] : course.X[i]; }
         private double PrimaryX(int i) { return reverse ? -primary.X[i] : primary.X[i]; }
         private PointF PointAt(double x, double y)
@@ -198,7 +204,9 @@ namespace RobotTraceViewer
             double dx = Math.Max(200, maxX - minX + 200), dy = Math.Max(200, maxY - minY + 200);
             minX = minX / 2 + maxX / 2 - dx / 2;
             minY = minY / 2 + maxY / 2 - dy / 2;
-            var plot = new Rectangle(45, 12, Width - 64, Height - 63);
+            int legendY = Height - Font.Height - 18;
+            int plotBottom = legendY - Font.Height - 7;
+            var plot = new Rectangle(45, 12, Width - 64, plotBottom - 12);
             scale = Math.Min(plot.Width / dx, plot.Height / dy);
             if (!(scale > 0)) return;
             left = plot.Left + (plot.Width - (float)(dx * scale)) / 2;
@@ -228,8 +236,7 @@ namespace RobotTraceViewer
                 {
                     PointF next = PointAt(X(i), course.Y[i]);
                     double ratio = maxSpeed == minSpeed ? 0.5 : (course.Speed[i] - minSpeed) / (maxSpeed - minSpeed);
-                    int c = Course.Finite(ratio) ? (int)(ratio * (SpeedColors.Length - 1)) : 0;
-                    pen.Color = SpeedColors[Math.Max(0, Math.Min(SpeedColors.Length - 1, c))];
+                    pen.Color = SpeedColor(ratio);
                     g.DrawLine(pen, prior, next);
                     prior = next;
                 }
@@ -281,20 +288,70 @@ namespace RobotTraceViewer
                 }
             var start = PointAt(X(0), course.Y[0]);
             using (var brush = new SolidBrush(Palette.Text)) g.FillRectangle(brush, start.X - 2, start.Y - 2, 4, 4);
+            DrawSpeedLegend(g, legendY, minSpeed, maxSpeed);
+        }
 
-            int legendY = Height - 25, legendX = 12, axisLabelX = Width - 57;
-            string speedLabel = Palette.Number(minSpeed) + " ～ " + Palette.Number(maxSpeed) + " mm/s";
-            int labelWidth = (int)Math.Ceiling(g.MeasureString(speedLabel, Font).Width);
-            int available = axisLabelX - legendX - labelWidth - 15;
-            int legendWidth = Math.Min(150, Math.Min(Width / 3, Math.Max(1, available)));
+        private void DrawSpeedLegend(Graphics g, int y, double min, double max)
+        {
+            const string speedUnit = "速度 [m/s]";
+            const int barHeight = 10, tickHeight = 4;
+            int labelY = y + barHeight + tickHeight;
+            float unitX = Width - 8 - g.MeasureString(speedUnit, Font).Width;
+            TextAt(g, speedUnit, Palette.Muted, unitX, y - Math.Max(0, (Font.Height - barHeight) / 2));
+
+            const int subdivisions = 4;
+            double minMeters = min / 1000, maxMeters = max / 1000;
+            var speeds = new double[subdivisions + 1];
+            var labels = new string[subdivisions + 1];
+            var widths = new float[labels.Length];
+            float widest = 0;
+            for (int i = 0; i < labels.Length; i++)
+            {
+                double fraction = (double)i / subdivisions;
+                double speed = minMeters * (1 - fraction) + maxMeters * fraction;
+                speeds[i] = Math.Round(speed, MidpointRounding.AwayFromZero);
+                labels[i] = speeds[i].ToString("F0", CultureInfo.InvariantCulture);
+                widths[i] = g.MeasureString(labels[i], Font).Width;
+                widest = Math.Max(widest, widths[i]);
+            }
+
+            int leftEdge = (int)Math.Ceiling(8 + widths[0] / 2);
+            int rightEdge = (int)Math.Floor(unitX - 8 - widths[subdivisions] / 2);
+            int span = rightEdge - leftEdge;
+            if (span < 1) return;
+            bool constant = min == max;
             using (var brush = new SolidBrush(SpeedColors[0]))
-                for (int i = 0; i < legendWidth; i++)
+                for (int x = 0; x <= span; x++)
                 {
-                    brush.Color = SpeedColors[i * (SpeedColors.Length - 1) / Math.Max(1, legendWidth - 1)];
-                    g.FillRectangle(brush, legendX + i, legendY + 4, 1, 9);
+                    brush.Color = SpeedColor(constant ? 0.5 : (double)x / span);
+                    g.FillRectangle(brush, leftEdge + x, y, 1, barHeight);
                 }
-            TextAt(g, speedLabel, Palette.Muted, legendX + legendWidth + 7, legendY);
-            TextAt(g, "X [mm]", Palette.Muted, axisLabelX, legendY);
+            bool singleLabel = labels[0] == labels[subdivisions];
+            if (!singleLabel && span < (widths[0] + widths[subdivisions]) / 2 + 4) return;
+            int step = subdivisions;
+            if (!singleLabel && span >= 2 * (widest + 5)) step = subdivisions / 2;
+            if (!singleLabel && span >= 4 * (widest + 5)) step = 1;
+            double previousSpeed = double.NaN;
+            float labelRight = float.NegativeInfinity;
+            float finalLabelLeft = rightEdge - widths[subdivisions] / 2;
+            using (var pen = new Pen(Palette.Muted))
+                for (int i = singleLabel ? subdivisions / 2 : 0; i <= subdivisions; i += step)
+                {
+                    double fraction = (double)i / subdivisions;
+                    bool interior = !singleLabel && i > 0 && i < subdivisions;
+                    if (interior)
+                    {
+                        if (speeds[i] == previousSpeed || speeds[i] == speeds[subdivisions]) continue;
+                        fraction = (speeds[i] - minMeters) / (maxMeters - minMeters);
+                    }
+                    int x = leftEdge + (int)Math.Round(span * fraction);
+                    float labelLeft = x - widths[i] / 2;
+                    if (interior && (labelLeft < labelRight + 5 || x + widths[i] / 2 + 5 > finalLabelLeft)) continue;
+                    g.DrawLine(pen, x, y + barHeight, x, labelY - 1);
+                    TextAt(g, labels[i], Palette.Text, labelLeft, labelY);
+                    previousSpeed = speeds[i];
+                    labelRight = x + widths[i] / 2;
+                }
         }
 
         private void Grid(Graphics g, Rectangle plot)
@@ -308,6 +365,8 @@ namespace RobotTraceViewer
             if (!(step > 0) || !Course.Finite(step)) return;
             double relative = rough / step;
             step *= relative <= 2 ? 2 : relative <= 5 ? 5 : 10;
+            const string xUnit = "X [mm]";
+            float unitX = Width - 8 - g.MeasureString(xUnit, Font).Width;
             using (var pen = new Pen(Palette.Grid))
             {
                 double value = Math.Ceiling(xmin / step) * step;
@@ -315,7 +374,9 @@ namespace RobotTraceViewer
                 {
                     float x = PointAt(value, minY).X;
                     g.DrawLine(pen, x, plot.Top, x, plot.Bottom);
-                    TextAt(g, Palette.Number(value), Palette.Muted, x - 10, plot.Bottom + 3);
+                    string label = Palette.Number(value);
+                    if (x - 10 + g.MeasureString(label, Font).Width + 4 <= unitX)
+                        TextAt(g, label, Palette.Muted, x - 10, plot.Bottom + 3);
                 }
                 value = Math.Ceiling(ymin / step) * step;
                 for (int i = 0; i < 100 && value <= ymax; i++, value += step)
@@ -327,6 +388,7 @@ namespace RobotTraceViewer
                 g.DrawRectangle(pen, plot);
             }
             TextAt(g, "Y [mm]", Palette.Muted, 1, 1);
+            TextAt(g, xUnit, Palette.Muted, unitX, plot.Bottom + 3);
         }
 
         protected override void DrawSelection(Graphics g)
@@ -1083,6 +1145,7 @@ namespace RobotTraceViewer
 
     internal sealed class SensorView : Control
     {
+        private const int RowsEachSide = 3;
         private double[][] values;
         private Course course;
         private int selected;
@@ -1108,15 +1171,18 @@ namespace RobotTraceViewer
             using (var cursor = new Pen(Palette.Cursor, 1.3f))
             {
                 g.DrawString("ラインセンサー  0: 黒 / 4096: 白", Font, label, 10, 3);
-                if (Width < 150 || Height < 82 || values == null || course == null) return;
-                int x0 = 95, cell = (Width - x0 - 12) / 10, rowHeight = Math.Max(9, (Height - 43) / 5);
-                for (int k = 0; k < 10; k++) g.DrawString(k.ToString(), Font, label, x0 + k * cell + cell / 2 - 4, 21);
-                for (int i = 0; i < 5; i++)
+                const int rowCount = RowsEachSide * 2 + 1;
+                int headerY = Font.Height + 5, rowsY = headerY + Font.Height + 3;
+                int rowHeight = (Height - rowsY - 4) / rowCount;
+                if (Width < 150 || rowHeight < Math.Max(9, Font.Height - 2) || values == null || course == null) return;
+                int x0 = 95, cell = (Width - x0 - 12) / 10;
+                for (int k = 0; k < 10; k++) g.DrawString(k.ToString(), Font, label, x0 + k * cell + cell / 2 - 4, headerY);
+                for (int i = 0; i < rowCount; i++)
                 {
-                    int row = selected + 2 - i, y = 39 + rowHeight * i;
+                    int row = selected + RowsEachSide - i, y = rowsY + rowHeight * i;
                     bool valid = row >= 0 && row < course.Time.Length;
                     g.DrawString(valid ? course.Time[row].ToString("0.000", CultureInfo.InvariantCulture) + " s" : "—",
-                        Font, label, 10, y - 2);
+                        Font, label, 10, y + (rowHeight - Font.Height) / 2);
                     for (int j = 0; j < 10; j++)
                     {
                         int gray = valid && values[j] != null
@@ -1124,7 +1190,7 @@ namespace RobotTraceViewer
                         color.Color = Color.FromArgb(gray, gray, gray);
                         g.FillRectangle(color, x0 + cell * j, y, cell - 1, rowHeight - 1);
                     }
-                    if (i == 2) g.DrawRectangle(cursor, x0 - 1, y - 1, cell * 10, rowHeight);
+                    if (i == RowsEachSide) g.DrawRectangle(cursor, x0 - 1, y - 1, cell * 10, rowHeight);
                 }
             }
         }

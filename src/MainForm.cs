@@ -223,7 +223,7 @@ namespace RobotTraceViewer
             table.Margin = new Padding(0, 0, 8, 0);
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
             var header = Table(5, 1);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
