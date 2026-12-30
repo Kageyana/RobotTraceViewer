@@ -13,7 +13,7 @@ namespace RobotTraceViewer
 {
     internal sealed class MainForm : Form, IMessageFilter
     {
-        private const int OverlayHeaderHeight = 74;
+        private const int GraphHeaderHeight = 32;
         private const int NormalView = -1, CourseView = -2;
         private const string AllModes = "すべての走行モード";
         private static readonly string[] GraphTitles = {"速度", "角速度"};
@@ -35,8 +35,12 @@ namespace RobotTraceViewer
         private bool updating, busy;
         private readonly List<LogItem> items = new List<LogItem>();
         private readonly List<ComparisonRun> comparisonRuns = new List<ComparisonRun>();
-        private readonly ToolTip comparisonTips = new ToolTip();
-        private FlowLayoutPanel comparisonLegend;
+        private readonly TextBox graphSearch = new TextBox {
+            AccessibleName = "ログ名で検索", Dock = DockStyle.Fill, Margin = new Padding(2, 4, 0, 4),
+            BackColor = Palette.Surface, ForeColor = Palette.Text, BorderStyle = BorderStyle.FixedSingle
+        };
+        private DataGridView graphLegend;
+        private int activeGraph;
         private Button addComparison, endComparison;
         private double[] comparisonTime;
         private double comparisonStart, comparisonSpan;
@@ -49,9 +53,7 @@ namespace RobotTraceViewer
         private readonly TimePlot analysisPlot = new TimePlot();
         private readonly SensorView sensor = new SensorView();
         private readonly TimePlot[] plots = new TimePlot[GraphTitles.Length];
-        private readonly FlowLayoutPanel[] graphLegends = new FlowLayoutPanel[GraphTitles.Length];
-        private readonly Label[] graphCaptions = new Label[GraphTitles.Length];
-        private readonly Button[] graphSelectors = new Button[GraphTitles.Length];
+        private readonly Button[] graphCaptions = new Button[GraphTitles.Length];
         private readonly ComboBox[] flagColumns = new ComboBox[3];
         private readonly CheckBox[] flagChecks = new CheckBox[3];
         private readonly AnalysisFields[] analysis = new AnalysisFields[2];
@@ -150,7 +152,6 @@ namespace RobotTraceViewer
             Disposed += (s, e) => {
                 Application.RemoveMessageFilter(this);
                 scrollTimer.Dispose();
-                comparisonTips.Dispose();
             };
             Shown += async (s, e) => await Initialize();
             FormClosing += (s, e) => {
@@ -286,9 +287,10 @@ namespace RobotTraceViewer
         private void BuildGraphs()
         {
             var page = Page("グラフ");
-            var body = Table(1, 3);
+            var body = Table(2, 2);
+            body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 245));
             body.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var toolbar = TimeZoomBar(comparisonControls: true);
             addComparison = Button("CSVを比較", async () => await PickComparisonFiles());
@@ -297,109 +299,203 @@ namespace RobotTraceViewer
             toolbar.Controls.Add(addComparison);
             toolbar.Controls.Add(endComparison);
             body.Controls.Add(toolbar, 0, 0);
-            comparisonLegend = Row();
-            comparisonLegend.WrapContents = true;
-            comparisonLegend.AutoScroll = true;
-            comparisonLegend.Visible = false;
-            body.Controls.Add(comparisonLegend, 0, 1);
+            body.SetColumnSpan(toolbar, 2);
+
+            var sidebar = Table(1, 2);
+            sidebar.Margin = new Padding(8, 0, 0, 0);
+            sidebar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, GraphHeaderHeight));
+            sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var searchBar = Table(2, 1);
+            searchBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            searchBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            searchBar.Controls.Add(Label("検索", Palette.Text), 0, 0);
+            searchBar.Controls.Add(graphSearch, 1, 0);
+            sidebar.Controls.Add(searchBar, 0, 0);
+            graphLegend = BuildGraphLegend();
+            graphSearch.TextChanged += (s, e) => RebuildGraphLegend();
+            sidebar.Controls.Add(graphLegend, 0, 1);
+            body.Controls.Add(sidebar, 1, 1);
+
             var table = Table(1, 2 * plots.Length);
             graphTable = table;
             for (int i = 0; i < plots.Length; i++)
             {
-                int ix = i;
-                table.RowStyles.Add(new RowStyle(SizeType.Absolute, OverlayHeaderHeight));
+                int graph = i;
+                table.RowStyles.Add(new RowStyle(SizeType.Absolute, GraphHeaderHeight));
                 table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                var header = Table(1, 2);
-                header.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-                header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                graphSelectors[i] = Button("系列を選択", () => EditGraphSeries(ix));
-                graphSelectors[i].AccessibleName = GraphTitles[i] + "の系列を選択";
-                graphSelectors[i].Enabled = false;
-                graphCaptions[i] = Label(GraphTitles[i], Palette.Text);
-                header.Controls.Add(Row(graphCaptions[i], graphSelectors[i]), 0, 0);
-                var legend = Row();
-                legend.WrapContents = true;
-                legend.AutoScroll = true;
-                graphLegends[i] = legend;
-                header.Controls.Add(legend, 0, 1);
-                table.Controls.Add(header, 0, 2 * i);
+                var caption = Button(GraphTitles[i], () => SetActiveGraph(graph));
+                caption.AutoSize = false;
+                caption.Dock = DockStyle.Fill;
+                caption.Margin = new Padding(0, 1, 0, 2);
+                caption.TextAlign = ContentAlignment.MiddleLeft;
+                graphCaptions[i] = caption;
+                table.Controls.Add(caption, 0, 2 * i);
                 plots[i] = new TimePlot {Dock = DockStyle.Fill};
+                plots[i].MouseDown += (s, e) => SetActiveGraph(graph);
                 WirePlot(plots[i], comparisonControls: true);
                 table.Controls.Add(plots[i], 0, 2 * i + 1);
             }
-            body.Controls.Add(table, 0, 2);
+            UpdateGraphCaptions();
+            body.Controls.Add(table, 0, 1);
             page.Controls.Add(body);
         }
 
-        private void EditGraphSeries(int index)
+        private void SetActiveGraph(int graph)
         {
-            if (log == null || busy) return;
-            var graph = settings.Graphs[index];
-            var existing = graph.ToDictionary(s => s.Name, StringComparer.Ordinal);
-            var columns = log.Names.Concat(existing.Keys).Distinct().OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
-            using (var dialog = new Form {
-                Text = GraphTitles[index] + "の系列", StartPosition = FormStartPosition.CenterParent,
-                ClientSize = new Size(415, 427), FormBorderStyle = FormBorderStyle.FixedDialog,
-                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Font,
-                BackColor = Palette.Background, ForeColor = Palette.Text, AutoScaleMode = AutoScaleMode.Dpi
-            })
-            {
-                var list = new CheckedListBox {
-                    Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false,
-                    BackColor = Palette.Surface, ForeColor = Palette.Text, AccessibleName = "グラフに追加するログ列"
-                };
-                foreach (string name in columns) list.Items.Add(name, existing.ContainsKey(name));
-                var ok = Button("適用", () => { });
-                ok.DialogResult = DialogResult.OK;
-                var cancel = Button("キャンセル", () => { });
-                cancel.DialogResult = DialogResult.Cancel;
-                dialog.AcceptButton = ok;
-                dialog.CancelButton = cancel;
-                var layout = Table(1, 2);
-                layout.Padding = new Padding(10);
-                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-                layout.Controls.Add(list, 0, 0);
-                layout.Controls.Add(Row(ok, cancel), 0, 1);
-                dialog.Controls.Add(layout);
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                var selected = list.CheckedItems.Cast<string>().ToArray();
-                var keep = new HashSet<string>(selected, StringComparer.Ordinal);
-                graph.RemoveAll(s => !keep.Contains(s.Name));
-                foreach (string name in selected)
-                    if (!existing.ContainsKey(name)) graph.Add(new GraphSeries(name));
-            }
-            RebuildLegend(index);
-            RefreshGraphWindow(index);
+            if (activeGraph == graph) return;
+            activeGraph = graph;
+            UpdateGraphCaptions();
+            RebuildGraphLegend(keepScroll: true);
         }
 
-        private void RebuildLegend(int index)
+        private void UpdateGraphCaptions()
         {
-            var legend = graphLegends[index];
-            var graph = settings.Graphs[index];
-            graphSelectors[index].Enabled = log != null;
-            legend.SuspendLayout();
+            for (int i = 0; i < plots.Length; i++)
+            {
+                var caption = graphCaptions[i];
+                caption.Text = GraphTitles[i] + (Comparing ? (i == 0 ? " (m/s)" : " (°/s)") : "");
+                caption.ForeColor = i == activeGraph ? Palette.Cyan : Palette.Text;
+                caption.FlatAppearance.BorderColor = i == activeGraph ? Palette.Cyan : Palette.Grid;
+            }
+        }
+
+        private DataGridView BuildGraphLegend()
+        {
+            var grid = new DataGridView {
+                AccessibleName = "グラフに表示するログ", Dock = DockStyle.Fill, Margin = Padding.Empty,
+                BackgroundColor = Palette.Inset, BorderStyle = BorderStyle.None, GridColor = Palette.Grid,
+                AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false,
+                AllowUserToResizeColumns = false, RowHeadersVisible = false, MultiSelect = false,
+                SelectionMode = DataGridViewSelectionMode.CellSelect, ScrollBars = ScrollBars.Vertical,
+                CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal, EnableHeadersVisualStyles = false,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                ColumnHeadersHeight = GraphHeaderHeight
+            };
+            grid.RowTemplate.Height = 24;
+            grid.DefaultCellStyle.BackColor = Palette.Inset;
+            grid.DefaultCellStyle.ForeColor = Palette.Text;
+            grid.DefaultCellStyle.SelectionBackColor = Palette.Grid;
+            grid.DefaultCellStyle.SelectionForeColor = Palette.Text;
+            grid.ColumnHeadersDefaultCellStyle.BackColor = Palette.Surface;
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Palette.Text;
+            grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            grid.Columns.Add(new DataGridViewTextBoxColumn {
+                HeaderText = "ログ列", ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+            });
+            grid.Columns[0].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            grid.Columns.Add(new DataGridViewCheckBoxColumn {
+                HeaderText = GraphTitles[activeGraph], Width = 56, SortMode = DataGridViewColumnSortMode.NotSortable
+            });
+            grid.CurrentCellDirtyStateChanged += (s, e) => {
+                if (grid.IsCurrentCellDirty) grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            grid.CellMouseDown += (s, e) => {
+                if (e.Button != MouseButtons.Left || e.RowIndex < 0 || e.ColumnIndex != 0) return;
+                var check = grid.Rows[e.RowIndex].Cells[1] as DataGridViewCheckBoxCell;
+                if (check != null && !check.ReadOnly) check.Value = !(bool)check.Value;
+            };
+            grid.CellValueChanged += GraphVisibilityChanged;
+            grid.CellPainting += PaintGraphLegendColor;
+            return grid;
+        }
+
+        private void RebuildGraphLegend(bool keepScroll = false)
+        {
+            int firstRow = keepScroll ? graphLegend.FirstDisplayedScrollingRowIndex : -1;
+            string query = graphSearch.Text.Trim();
+            bool wasUpdating = updating;
+            updating = true;
+            graphLegend.SuspendLayout();
             try
             {
-                while (legend.Controls.Count > 0) legend.Controls[0].Dispose();
-                if (log == null) return;
-                for (int i = 0; i < graph.Count; i++)
+                graphLegend.Columns[0].HeaderText = Comparing ? "走行ログ" : "ログ列";
+                graphLegend.Columns[1].HeaderText = GraphTitles[activeGraph];
+                graphLegend.AccessibleName = GraphTitles[activeGraph] + "グラフに表示するログ";
+                graphLegend.Rows.Clear();
+                if (Comparing)
+                    AddComparisonLegendRows(query);
+                else if (log != null)
                 {
-                    var series = graph[i];
-                    bool available = log.Has(series.Name);
-                    var check = Check(available ? series.Name : series.Name + "（列なし）");
-                    check.ForeColor = SeriesColors[i % SeriesColors.Length];
-                    check.Enabled = available;
-                    check.Checked = available && series.Visible;
-                    check.Margin = new Padding(4, 1, 10, 1);
-                    check.CheckedChanged += (s, e) => {
-                        series.Visible = check.Checked;
-                        RefreshGraphWindow(index);
-                    };
-                    legend.Controls.Add(check);
+                    var entries = settings.Graphs[activeGraph];
+                    foreach (string name in log.Names)
+                    {
+                        if (!MatchesGraphSearch(name, query)) continue;
+                        int index = entries.FindIndex(entry => entry.Name == name);
+                        bool visible = index >= 0 && entries[index].Visible;
+                        var row = AddGraphLegendRow(name, name, visible);
+                        if (visible) row.Cells[1].Tag = SeriesColor(index);
+                    }
                 }
             }
-            finally { legend.ResumeLayout(true); }
+            finally
+            {
+                graphLegend.ResumeLayout(true);
+                updating = wasUpdating;
+            }
+            if (firstRow >= 0 && firstRow < graphLegend.Rows.Count)
+                graphLegend.FirstDisplayedScrollingRowIndex = firstRow;
+        }
+
+        private static bool MatchesGraphSearch(string name, string query)
+        {
+            return name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private DataGridViewRow AddGraphLegendRow(string name, string tooltip, bool visible)
+        {
+            var row = graphLegend.Rows[graphLegend.Rows.Add(name, visible)];
+            row.Cells[0].ToolTipText = tooltip;
+            return row;
+        }
+
+        private void GraphVisibilityChanged(object sender, DataGridViewCellEventArgs e)
+        {
+            if (updating || e.RowIndex < 0 || e.ColumnIndex < 1) return;
+            var row = graphLegend.Rows[e.RowIndex];
+            var cell = row.Cells[e.ColumnIndex] as DataGridViewCheckBoxCell;
+            if (cell == null) return;
+
+            int graph = activeGraph;
+            bool visible = (bool)cell.Value;
+            var run = row.Tag as ComparisonRun;
+            if (run != null)
+            {
+                run.Visible[graph] = visible;
+                cell.Tag = visible ? (object)ComparisonColor(comparisonRuns.IndexOf(run)) : null;
+                RefreshComparisonGraph(graph, ComparisonCursor());
+            }
+            else
+            {
+                string name = (string)row.Cells[0].Value;
+                var entries = settings.Graphs[graph];
+                int index = entries.FindIndex(entry => entry.Name == name);
+                if (index < 0)
+                {
+                    if (!visible) return;
+                    index = entries.Count;
+                    entries.Add(new GraphSeries(name));
+                }
+                entries[index].Visible = visible;
+                cell.Tag = visible ? (object)SeriesColor(index) : null;
+                RefreshGraphWindow(graph);
+            }
+            graphLegend.InvalidateCell(cell);
+        }
+
+        private void PaintGraphLegendColor(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex < 1) return;
+            var color = graphLegend.Rows[e.RowIndex].Cells[e.ColumnIndex].Tag;
+            if (!(color is Color)) return;
+            e.Paint(e.ClipBounds, e.PaintParts);
+            using (var pen = new Pen((Color)color, 2))
+            {
+                int y = e.CellBounds.Top + e.CellBounds.Height / 2;
+                e.Graphics.DrawLine(pen, e.CellBounds.Right - 14, y, e.CellBounds.Right - 6, y);
+            }
+            e.Handled = true;
         }
 
         private void BuildAnalysis()
@@ -471,12 +567,13 @@ namespace RobotTraceViewer
             try
             {
                 bool single = pane >= 0 && pane < plots.Length;
+                if (single) SetActiveGraph(pane);
                 for (int i = 0; i < plots.Length; i++)
                 {
                     bool visible = !single || i == pane;
                     graphTable.GetControlFromPosition(0, 2 * i).Visible = visible;
                     plots[i].Visible = visible;
-                    graphTable.RowStyles[2 * i].Height = visible ? (Comparing ? 32 : OverlayHeaderHeight) : 0;
+                    graphTable.RowStyles[2 * i].Height = visible ? GraphHeaderHeight : 0;
                     var style = graphTable.RowStyles[2 * i + 1];
                     style.SizeType = visible ? SizeType.Percent : SizeType.Absolute;
                     style.Height = visible ? 100 : 0;
@@ -755,41 +852,35 @@ namespace RobotTraceViewer
 
         private void UpdateComparisonControls()
         {
-            var body = (TableLayoutPanel)comparisonLegend.Parent;
-            body.SuspendLayout();
-            try
+            addComparison.Text = Comparing ? "比較CSVを追加" : "CSVを比較";
+            endComparison.Visible = Comparing;
+            UpdateGraphCaptions();
+            RebuildGraphLegend();
+        }
+
+        private void AddComparisonLegendRows(string query)
+        {
+            var duplicates = new HashSet<string>(comparisonRuns.GroupBy(run => Path.GetFileName(run.Path), StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() > 1).Select(group => group.Key), StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < comparisonRuns.Count; i++)
             {
-                comparisonTips.RemoveAll();
-                while (comparisonLegend.Controls.Count > 0) comparisonLegend.Controls[0].Dispose();
-                var duplicates = new HashSet<string>(comparisonRuns.GroupBy(run => Path.GetFileName(run.Path), StringComparer.OrdinalIgnoreCase)
-                    .Where(group => group.Count() > 1).Select(group => group.Key), StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < comparisonRuns.Count; i++)
+                var run = comparisonRuns[i];
+                string name = Path.GetFileName(run.Path);
+                if (!MatchesGraphSearch(name, query)) continue;
+                bool available = run.Values(activeGraph) != null;
+                bool visible = available && run.Visible[activeGraph];
+                var row = AddGraphLegendRow(duplicates.Contains(name) ? (i + 1) + "  " + name : name, run.Path, visible);
+                row.Tag = run;
+                if (!available)
                 {
-                    var run = comparisonRuns[i];
-                    string name = Path.GetFileName(run.Path);
-                    var check = Check(duplicates.Contains(name) ? (i + 1) + "  " + name : name);
-                    check.ForeColor = ComparisonColor(i);
-                    check.Checked = run.Visible;
-                    check.Margin = new Padding(4, 1, 10, 1);
-                    check.CheckedChanged += (s, e) => {
-                        run.Visible = check.Checked;
-                        RefreshComparisonPlots();
+                    row.Cells[1] = new DataGridViewTextBoxCell {
+                        Value = "—", ToolTipText = GraphTitles[activeGraph] + "の列がありません。",
+                        Style = new DataGridViewCellStyle {Alignment = DataGridViewContentAlignment.MiddleCenter}
                     };
-                    comparisonTips.SetToolTip(check, run.Path);
-                    comparisonLegend.Controls.Add(check);
+                    row.Cells[1].ReadOnly = true;
                 }
-                comparisonLegend.Visible = Comparing;
-                body.RowStyles[1].Height = Comparing ? 49 : 0;
-                addComparison.Text = Comparing ? "比較CSVを追加" : "CSVを比較";
-                endComparison.Visible = Comparing;
-                for (int i = 0; i < plots.Length; i++)
-                {
-                    graphCaptions[i].Text = GraphTitles[i] + (Comparing ? (i == 0 ? " (m/s)" : " (°/s)") : "");
-                    graphSelectors[i].Visible = graphLegends[i].Visible = !Comparing;
-                }
-                SetExpandedPane(expandedPane);
+                else if (visible) row.Cells[1].Tag = ComparisonColor(i);
             }
-            finally { body.ResumeLayout(true); }
         }
 
         private double[] ComparisonCursor()
@@ -811,19 +902,21 @@ namespace RobotTraceViewer
         private void RefreshComparisonPlots()
         {
             var cursorTime = ComparisonCursor();
-            for (int graph = 0; graph < plots.Length; graph++)
+            for (int graph = 0; graph < plots.Length; graph++) RefreshComparisonGraph(graph, cursorTime);
+        }
+
+        private void RefreshComparisonGraph(int graph, double[] cursorTime)
+        {
+            var series = new List<PlotSeries>();
+            for (int i = 0; i < comparisonRuns.Count; i++)
             {
-                var series = new List<PlotSeries>();
-                for (int i = 0; i < comparisonRuns.Count; i++)
-                {
-                    var run = comparisonRuns[i];
-                    var values = graph == 0 ? run.Speed : run.Yaw;
-                    if (run.Visible && values != null)
-                        series.Add(new PlotSeries(run.Time, values, ComparisonColor(i)));
-                }
-                plots[graph].SetComparison(comparisonTime, cursorTime, series.ToArray());
-                plots[graph].SetWindow(comparisonStart, comparisonStart + comparisonSpan);
+                var run = comparisonRuns[i];
+                var values = run.Values(graph);
+                if (run.Visible[graph] && values != null)
+                    series.Add(new PlotSeries(run.Time, values, ComparisonColor(i)));
             }
+            plots[graph].SetComparison(comparisonTime, cursorTime, series.ToArray());
+            plots[graph].SetWindow(comparisonStart, comparisonStart + comparisonSpan);
         }
 
         private void SetComparisonWindow(double start, double span)
@@ -840,11 +933,7 @@ namespace RobotTraceViewer
             comparisonRuns.Clear();
             comparisonTime = null;
             UpdateComparisonControls();
-            for (int i = 0; i < plots.Length; i++)
-            {
-                RebuildLegend(i);
-                RefreshGraphWindow(i);
-            }
+            for (int i = 0; i < plots.Length; i++) RefreshGraphWindow(i);
             Report("走行比較を終了しました。", false);
         }
 
@@ -1046,11 +1135,8 @@ namespace RobotTraceViewer
             }
             else
             {
-                for (int i = 0; i < plots.Length; i++)
-                {
-                    RebuildLegend(i);
-                    RefreshGraph(i);
-                }
+                RebuildGraphLegend();
+                for (int i = 0; i < plots.Length; i++) RefreshGraph(i);
             }
             SetAnalysis(data == null ? null : data.Left, data == null ? null : data.Right);
             RefreshRange();
@@ -1070,11 +1156,13 @@ namespace RobotTraceViewer
                     var entry = graph[j];
                     if (!entry.Visible) continue;
                     var values = log.Column(entry.Name);
-                    if (values != null) series.Add(new PlotSeries(course.Time, values, SeriesColors[j % SeriesColors.Length]));
+                    if (values != null) series.Add(new PlotSeries(course.Time, values, SeriesColor(j)));
                 }
             }
             plots[i].SetSeries(course == null ? null : course.Time, series.ToArray());
         }
+
+        private static Color SeriesColor(int index) { return SeriesColors[index % SeriesColors.Length]; }
 
         private void RefreshGraphWindow(int index)
         {
@@ -1212,14 +1300,14 @@ namespace RobotTraceViewer
                     var header = graphTable.GetControlFromPosition(0, 2 * i);
                     if (PointerIsOver(plots[i], screen) || PointerIsOver(header, screen)) return i;
                 }
-                if (PointerIsOver(tabs.SelectedTab, screen)) return 0;
+                if (PointerIsOver(tabs.SelectedTab, screen)) return activeGraph;
             }
             if (coursePane.ContainsFocus) return CourseView;
             if (analysisTable.Visible) return plots.Length;
             if (!graphTable.Visible) return CourseView;
             for (int i = 0; i < plots.Length; i++)
                 if (graphTable.GetControlFromPosition(0, 2 * i).ContainsFocus) return i;
-            return 0;
+            return activeGraph;
         }
 
         private static bool PointerIsOver(Control control, Point screen)
@@ -1241,7 +1329,7 @@ namespace RobotTraceViewer
                 return true;
             }
             var focused = FindFocused(this);
-            if (course != null && !(focused is TextBoxBase) && !(focused is ComboBox) && !(focused is NumericUpDown)
+            if (course != null && !graphLegend.ContainsFocus && !(focused is TextBoxBase) && !(focused is ComboBox) && !(focused is NumericUpDown)
                 && ((keyData == Keys.Left) || (keyData == Keys.Right)))
             {
                 Step(keyData == Keys.Left ? -1 : 1);
@@ -1470,7 +1558,7 @@ namespace RobotTraceViewer
     {
         public readonly string Path;
         public readonly double[] Time, Speed, Yaw;
-        public bool Visible = true;
+        public readonly bool[] Visible = {true, true};
 
         private ComparisonRun(string path, double[] time, double[] speed, double[] yaw)
         {
@@ -1479,6 +1567,8 @@ namespace RobotTraceViewer
             Speed = speed;
             Yaw = yaw;
         }
+
+        public double[] Values(int graph) { return graph == 0 ? Speed : Yaw; }
 
         public static ComparisonRun Read(string path)
         {
