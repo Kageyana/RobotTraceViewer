@@ -913,7 +913,8 @@ namespace RobotTraceViewer
                 var run = comparisonRuns[i];
                 var values = run.Values(graph);
                 if (run.Visible[graph] && values != null)
-                    series.Add(new PlotSeries(run.Time, values, ComparisonColor(i)));
+                    series.Add(new PlotSeries(run.Time, values, ComparisonColor(i), Path.GetFileName(run.Path),
+                        graph == 0 ? "m/s" : "°/s"));
             }
             plots[graph].SetComparison(comparisonTime, cursorTime, series.ToArray());
             plots[graph].SetWindow(comparisonStart, comparisonStart + comparisonSpan);
@@ -1156,7 +1157,7 @@ namespace RobotTraceViewer
                     var entry = graph[j];
                     if (!entry.Visible) continue;
                     var values = log.Column(entry.Name);
-                    if (values != null) series.Add(new PlotSeries(course.Time, values, SeriesColor(j)));
+                    if (values != null) series.Add(new PlotSeries(course.Time, values, SeriesColor(j), entry.Name));
                 }
             }
             plots[i].SetSeries(course == null ? null : course.Time, series.ToArray());
