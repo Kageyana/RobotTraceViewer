@@ -3,32 +3,72 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
 
 namespace RobotTraceViewer
 {
+    [DataContract]
     internal sealed class ViewerSettings
     {
-        public string Folder, Time = "auto", Speed = "auto", Gyro = "auto";
-        public bool Diff, Radians, Shortcut, Match, Reverse;
-        public bool GraphClick = true;
-        public bool ShowPrimary = true;
-        public bool ShowWhiteLine = true;
-        public bool ShowCorrected = true;
-        public bool ShowPlan = true;
-        public bool ShowError = true;
-        public int ShortcutWindow = 15;
-        public double Scale = 1;
+        [DataMember] public string Folder, Time, Speed, Gyro;
+        [DataMember] public bool Diff, Radians, Shortcut, Match, Reverse;
+        [DataMember] public bool GraphClick, ShowPrimary, ShowWhiteLine, ShowCorrected, ShowPlan, ShowError;
+        [DataMember] public int ShortcutWindow;
+        [DataMember] public double Scale;
+        [DataMember] public List<GraphSeries>[] Graphs;
+        [DataMember] public string[] Flags;
+        [DataMember] public bool[] FlagEnabled;
+        [DataMember(Name = "Analysis")] private AnalysisChoice[] analysis;
+        public AnalysisChoice[] Analysis { get { return analysis; } }
+
         private static readonly string[] GraphKeys = {"graphSpeed", "graphYaw"};
-        public List<GraphSeries>[] Graphs = {
-            new List<GraphSeries> {new GraphSeries("encCurrentN"), new GraphSeries("targetSpeed"), new GraphSeries("encCurrentCorr_p")},
-            new List<GraphSeries> {new GraphSeries("gyroVal_Z"), new GraphSeries("targetAngularvelo")}
-        };
-        public string[] Flags = {"courseMarker", "", ""};
-        public bool[] FlagEnabled = new bool[3];
-        public readonly AnalysisChoice[] Analysis = {new AnalysisChoice(), new AnalysisChoice()};
+
+        public ViewerSettings() { SetDefaults(); }
+
+        [OnDeserializing]
+        private void SetDefaultsBeforeRead(StreamingContext context) { SetDefaults(); }
+
+        private void SetDefaults()
+        {
+            Time = Speed = Gyro = "auto";
+            GraphClick = ShowPrimary = ShowWhiteLine = ShowCorrected = ShowPlan = ShowError = true;
+            ShortcutWindow = 15;
+            Scale = 1;
+            Graphs = new[] {
+                new List<GraphSeries> {new GraphSeries("encCurrentN"), new GraphSeries("targetSpeed"), new GraphSeries("encCurrentCorr_p")},
+                new List<GraphSeries> {new GraphSeries("gyroVal_Z"), new GraphSeries("targetAngularvelo")}
+            };
+            Flags = new[] {"courseMarker", "", ""};
+            FlagEnabled = new bool[Flags.Length];
+            analysis = new[] {new AnalysisChoice(), new AnalysisChoice()};
+        }
 
         public static ViewerSettings Read(string path, string defaultFolder)
+        {
+            var settings = string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase)
+                ? ReadCsv(path, defaultFolder) : ReadJson(path);
+            if (string.IsNullOrWhiteSpace(settings.Folder)) settings.Folder = defaultFolder;
+            settings.Validate();
+            return settings;
+        }
+
+        private static ViewerSettings ReadJson(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                try
+                {
+                    var settings = (ViewerSettings)new DataContractJsonSerializer(typeof(ViewerSettings)).ReadObject(stream);
+                    if (settings != null) return settings;
+                }
+                catch (SerializationException error) { throw new FormatException("設定JSONを読み込めませんでした。", error); }
+            }
+            throw new FormatException("設定JSONには設定オブジェクトが必要です。");
+        }
+
+        private static ViewerSettings ReadCsv(string path, string defaultFolder)
         {
             var settings = new ViewerSettings {Folder = defaultFolder};
             var fields = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -48,9 +88,9 @@ namespace RobotTraceViewer
                 }
             }
             settings.Folder = Get(fields, "logFolderDir", defaultFolder);
-            settings.Time = Formula(fields, "timeEquation", settings.Time);
-            settings.Speed = Formula(fields, "velocityEquation", settings.Speed);
-            settings.Gyro = Formula(fields, "angularVelocityEquation", settings.Gyro);
+            settings.Time = Get(fields, "timeEquation", settings.Time);
+            settings.Speed = Get(fields, "velocityEquation", settings.Speed);
+            settings.Gyro = Get(fields, "angularVelocityEquation", settings.Gyro);
             settings.Diff = Boolean(fields, "diffCheckBox", false);
             settings.Radians = Boolean(fields, "radsCheckBox", false);
             settings.Shortcut = Boolean(fields, "plotSwitch", false);
@@ -66,8 +106,7 @@ namespace RobotTraceViewer
             if (direction != "CW" && direction != "CCW") throw new FormatException("switchDirection は CW または CCW です。");
             settings.Reverse = direction == "CCW";
             double scale;
-            if (!double.TryParse(Get(fields, "gyroScale", "1"), NumberStyles.Float, CultureInfo.InvariantCulture, out scale)
-                || !Course.Finite(scale) || scale < 0.9 || scale > 1.4)
+            if (!double.TryParse(Get(fields, "gyroScale", "1"), NumberStyles.Float, CultureInfo.InvariantCulture, out scale))
                 throw new FormatException("gyroScale は 0.9～1.4 です。");
             settings.Scale = scale;
             settings.ReadGraphs(fields);
@@ -82,8 +121,6 @@ namespace RobotTraceViewer
                 var choice = settings.Analysis[i];
                 choice.Name = Get(fields, "analysis" + suffix, choice.Name);
                 choice.Method = Get(fields, "smooth" + suffix, choice.Method);
-                if (Array.IndexOf(Wave.Methods, choice.Method) < 0)
-                    throw new FormatException("smooth" + suffix + " の平滑化方法が不明です。");
                 choice.Window = Integer(fields, "window" + suffix, choice.Window, 2, int.MaxValue);
                 choice.Normalize = Boolean(fields, "normalize" + suffix, false);
                 choice.Detrend = Boolean(fields, "detrend" + suffix, false);
@@ -91,42 +128,44 @@ namespace RobotTraceViewer
             return settings;
         }
 
+        private void Validate()
+        {
+            foreach (string formula in new[] {Time, Speed, Gyro})
+                if (!Course.IsAuto(formula)) Equation.Compile(formula);
+            if (ShortcutWindow < 1 || ShortcutWindow > 50)
+                throw new FormatException("移動平均の窓幅は1～50の整数で指定してください。");
+            if (!Course.Finite(Scale) || Scale < 0.9 || Scale > 1.4)
+                throw new FormatException("角度倍率は0.9～1.4で指定してください。");
+            if (Graphs == null || Graphs.Length != GraphKeys.Length)
+                throw new FormatException("速度と角速度の系列設定が必要です。");
+            for (int i = 0; i < Graphs.Length; i++)
+            {
+                var graph = Graphs[i];
+                if (graph == null || graph.Any(series => series == null || string.IsNullOrEmpty(series.Name))
+                    || graph.Select(series => series.Name).Distinct(StringComparer.Ordinal).Count() != graph.Count)
+                    throw new FormatException(GraphKeys[i] + " の系列設定が不正です。");
+            }
+            if (Flags == null || Flags.Length != 3 || Flags.Any(name => name == null)
+                || FlagEnabled == null || FlagEnabled.Length != Flags.Length)
+                throw new FormatException("フラグ設定は3件指定してください。");
+            if (Analysis == null || Analysis.Length != 2)
+                throw new FormatException("左右の波形解析設定が必要です。");
+            foreach (var choice in Analysis)
+                if (choice == null || choice.Name == null || choice.Window < 2 || Array.IndexOf(Wave.Methods, choice.Method) < 0)
+                    throw new FormatException("波形解析の列名、窓幅、または平滑化方法を確認してください。");
+        }
+
         public void Save(string path)
         {
             string full = Path.GetFullPath(path);
+            if (!string.Equals(Path.GetExtension(full), ".json", StringComparison.OrdinalIgnoreCase))
+                throw new FormatException("設定はファイル名の末尾を .json にして保存してください。");
             string temp = Path.Combine(Path.GetDirectoryName(full), Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
-                using (var w = new StreamWriter(temp, false, new UTF8Encoding(true)))
-                {
-                    w.WriteLine("key,value");
-                    Put(w, "logFolderDir", Folder);
-                    Put(w, "timeEquation", Time); Put(w, "velocityEquation", Speed); Put(w, "angularVelocityEquation", Gyro);
-                    Put(w, "diffCheckBox", State(Diff)); Put(w, "radsCheckBox", State(Radians));
-                    Put(w, "switchDirection", Reverse ? "CCW" : "CW");
-                    Put(w, "showPrimary", State(ShowPrimary));
-                    Put(w, "showWhiteLine", State(ShowWhiteLine));
-                    Put(w, "showCorrected", State(ShowCorrected));
-                    Put(w, "showPlan", State(ShowPlan));
-                    Put(w, "showError", State(ShowError));
-                    Put(w, "graphClick", State(GraphClick)); Put(w, "ylimMatch", On(Match)); Put(w, "plotSwitch", On(Shortcut));
-                    Put(w, "windowSlider", ShortcutWindow.ToString(CultureInfo.InvariantCulture));
-                    Put(w, "gyroScale", Scale.ToString("R", CultureInfo.InvariantCulture));
-                    for (int i = 0; i < Graphs.Length; i++)
-                        Put(w, GraphKeys[i], string.Join(",", Graphs[i].SelectMany(s => new[] {Csv.Escape(s.Name), State(s.Visible)})));
-                    for (int i = 0; i < Flags.Length; i++)
-                    {
-                        Put(w, "flag" + (i + 1), Flags[i]); Put(w, "flagEnabled" + (i + 1), State(FlagEnabled[i]));
-                    }
-                    for (int i = 0; i < Analysis.Length; i++)
-                    {
-                        string suffix = i == 0 ? "Left" : "Right";
-                        var choice = Analysis[i];
-                        Put(w, "analysis" + suffix, choice.Name); Put(w, "smooth" + suffix, choice.Method);
-                        Put(w, "window" + suffix, choice.Window.ToString(CultureInfo.InvariantCulture));
-                        Put(w, "normalize" + suffix, On(choice.Normalize)); Put(w, "detrend" + suffix, On(choice.Detrend));
-                    }
-                }
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Encoding.UTF8, false, true, "  "))
+                    new DataContractJsonSerializer(typeof(ViewerSettings)).WriteObject(writer, this);
                 if (File.Exists(full)) File.Replace(temp, full, null);
                 else File.Move(temp, full);
             }
@@ -171,13 +210,6 @@ namespace RobotTraceViewer
             return fields.TryGetValue(key, out value) ? value : fallback;
         }
 
-        private static string Formula(Dictionary<string, string> fields, string key, string fallback)
-        {
-            string value = Get(fields, key, fallback);
-            if (!Course.IsAuto(value)) Equation.Compile(value);
-            return value;
-        }
-
         private static bool Boolean(Dictionary<string, string> fields, string key, bool fallback)
         {
             string value = Get(fields, key, State(fallback)).Trim().ToLowerInvariant();
@@ -195,28 +227,38 @@ namespace RobotTraceViewer
             return (int)value;
         }
 
-        private static void Put(StreamWriter writer, string key, string value) { writer.WriteLine(key + "," + Csv.Escape(value)); }
         private static string State(bool value) { return value ? "true" : "false"; }
-        private static string On(bool value) { return value ? "On" : "Off"; }
     }
 
+    [DataContract]
     internal sealed class GraphSeries
     {
-        public readonly string Name;
-        public bool Visible;
+        [DataMember] public readonly string Name;
+        [DataMember] public bool Visible;
 
         public GraphSeries(string name, bool visible = true)
         {
             Name = name;
             Visible = visible;
         }
+
+        [OnDeserializing]
+        private void SetDefaultsBeforeRead(StreamingContext context) { Visible = true; }
     }
 
+    [DataContract]
     internal sealed class AnalysisChoice
     {
-        public string Name = "none", Method = "none";
-        public int Window = 2;
-        public bool Normalize, Detrend;
+        [DataMember] public string Name, Method;
+        [DataMember] public int Window;
+        [DataMember] public bool Normalize, Detrend;
+
+        public AnalysisChoice() { SetDefaults(); }
+
+        [OnDeserializing]
+        private void SetDefaultsBeforeRead(StreamingContext context) { SetDefaults(); }
+
+        private void SetDefaults() { Name = Method = "none"; Window = 2; }
 
         public double[] Apply(LogData log)
         {

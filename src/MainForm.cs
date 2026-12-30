@@ -23,7 +23,8 @@ namespace RobotTraceViewer
             Color.FromArgb(255, 145, 194), Color.FromArgb(130, 178, 255)
         };
         private readonly string startupFile;
-        private readonly string settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RobotTraceViewer.settings.csv");
+        private readonly string settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RobotTraceViewer.settings.json");
+        private readonly string legacySettingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RobotTraceViewer.settings.csv");
         private readonly string defaultFolder = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "v2"));
         private ViewerSettings settings;
         private LogData log;
@@ -700,8 +701,8 @@ namespace RobotTraceViewer
             table.RowStyles[10].Height = 28;
             table.Controls.Add(note, 0, 10); table.SetColumnSpan(note, 2);
             var actions = Row(Button("適用", async () => await ApplySettings()),
-                Button("設定CSVを読込", async () => await ImportSettings()),
-                Button("設定CSVを保存", async () => await ExportSettings()));
+                Button("設定を読み込む", async () => await ImportSettings()),
+                Button("設定を保存", async () => await ExportSettings()));
             table.Controls.Add(actions, 0, 11); table.SetColumnSpan(actions, 2);
             page.Controls.Add(table);
         }
@@ -809,19 +810,19 @@ namespace RobotTraceViewer
 
         private async Task Initialize()
         {
-            ViewerSettings candidate = settings;
-            if (File.Exists(settingsPath))
+            string sourcePath = File.Exists(settingsPath) ? settingsPath : legacySettingsPath;
+            if (File.Exists(sourcePath))
             {
-                try { candidate = ViewerSettings.Read(settingsPath, defaultFolder); }
+                try { settings = ViewerSettings.Read(sourcePath, defaultFolder); }
                 catch (Exception error) { Report(error.Message, true); }
             }
-            ApplySettingsControls(candidate);
+            ApplySettingsControls(settings);
             if (!string.IsNullOrWhiteSpace(startupFile))
             {
                 string path = Path.GetFullPath(startupFile);
-                await OpenDirectory(Path.GetDirectoryName(path), path, candidate);
+                await OpenDirectory(Path.GetDirectoryName(path), path, settings);
             }
-            else await OpenDirectory(candidate.Folder, null, candidate);
+            else await OpenDirectory(settings.Folder, null, settings);
         }
 
         private async Task PickFolder()
@@ -1484,7 +1485,7 @@ namespace RobotTraceViewer
         private async Task ImportSettings()
         {
             if (busy) return;
-            using (var file = new OpenFileDialog {Filter = "設定CSV (*.csv)|*.csv"})
+            using (var file = new OpenFileDialog {Filter = "設定ファイル (*.json;*.csv)|*.json;*.csv"})
             {
                 if (file.ShowDialog(this) != DialogResult.OK) return;
                 ViewerSettings candidate;
@@ -1498,7 +1499,9 @@ namespace RobotTraceViewer
         private Task ExportSettings()
         {
             if (!busy)
-                using (var file = new SaveFileDialog {Filter = "設定CSV (*.csv)|*.csv", FileName = "LogViewerSetting.csv"})
+                using (var file = new SaveFileDialog {
+                    Filter = "設定JSON (*.json)|*.json", DefaultExt = "json", FileName = "LogViewerSetting.json"
+                })
                     if (file.ShowDialog(this) == DialogResult.OK)
                     {
                         try { settings.Save(file.FileName); Report("適用済みの設定を保存しました。", false); }
