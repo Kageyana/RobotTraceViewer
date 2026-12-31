@@ -303,6 +303,23 @@ namespace RobotTraceViewer
                 settings.ShowCorrected = showCorrected.Checked;
                 await UpdateCourse(settings, rotation);
             };
+            var methods = new ContextMenuStrip();
+            var automatic = new ToolStripMenuItem("センサー推定（EKF＋RTS）");
+            var legacy = new ToolStripMenuItem("従来の係数補正");
+            methods.Items.AddRange(new ToolStripItem[] { automatic, legacy });
+            methods.Opening += (s, e) => {
+                e.Cancel = busy || log == null || Course.HasStoredCorrection(log);
+                automatic.Checked = !settings.LegacySlip;
+                legacy.Checked = settings.LegacySlip;
+            };
+            methods.ItemClicked += async (s, e) => {
+                if (busy || updating) return;
+                settings.LegacySlip = e.ClickedItem == legacy;
+                settings.ShowCorrected = true;
+                await UpdateCourse(settings, rotation);
+            };
+            showCorrected.ContextMenuStrip = methods;
+            showCorrected.Disposed += (s, e) => methods.Dispose();
             header.Controls.Add(showCorrected, 4, 0);
             showPlan.Visible = false;
             showPlan.Anchor = AnchorStyles.Left;
@@ -321,7 +338,7 @@ namespace RobotTraceViewer
                 coursePlot.ShowError(showError.Checked);
             };
             header.Controls.Add(showError, 6, 0);
-            toolTip.SetToolTip(showCorrected, "CSV変換時に周回のずれを補正した軌跡を表示します");
+
             toolTip.SetToolTip(showPlan, "機体が追従しようとした計画経路を赤線で重ねます");
             toolTip.SetToolTip(showError, "計画経路からの横ずれを、選択中の周だけ10倍の長さの矢印で示します");
             header.Controls.Add(rotate, 7, 0);
@@ -1163,8 +1180,15 @@ namespace RobotTraceViewer
                 primary = data == null ? null : data.Primary;
                 var line = data == null ? null : data.Line;
                 bool ready = line != null && line.Error == null;
-                showCorrected.Visible = log != null && Course.HasCorrected(log);
-                showCorrected.Checked = settings.ShowCorrected;
+                bool stored = log != null && Course.HasStoredCorrection(log);
+                string unavailable = log == null || stored ? null : WheelTrajectory.UnavailableReason(log);
+                showCorrected.Text = stored ? "補正後" : unavailable == null ? "滑り補正" : "滑り補正（" + unavailable + "）";
+                toolTip.SetToolTip(showCorrected, stored ? "CSVに保存された補正後の座標が表示されます" :
+                    "この走行のログだけで縦滑りと横滑りが補正されます。右クリックで方式を選べます。速度と距離は変わりません。" +
+                    (course == null || course.CorrectionInfo == null ? "" : Environment.NewLine + course.CorrectionInfo));
+                showCorrected.Enabled = log != null && unavailable == null;
+                showCorrected.Visible = log != null;
+                showCorrected.Checked = showCorrected.Enabled && settings.ShowCorrected;
                 showPlan.Visible = data != null && data.PlanX != null;
                 showPlan.Checked = settings.ShowPlan;
                 pathError = data == null || data.PlanX == null ? null : log.Column("pathErrorY_mm");
@@ -1439,7 +1463,7 @@ namespace RobotTraceViewer
                 Gyro = gyroFormula.Text.Trim(), Diff = diff.Checked, Radians = radians.Checked, Reverse = reverse.Checked,
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
                 Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
-                ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
+                ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, LegacySlip = settings.LegacySlip, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
             };
             for (int i = 0; i < 3; i++)
             {
@@ -1774,7 +1798,7 @@ namespace RobotTraceViewer
                     throw new FormatException("参照番号に一致する一次走行ログではありません。");
                 if (source.Meta.ContainsKey("logExpectedRows") && ReadNumber(source, "logExpectedRows") != source.Count)
                     throw new FormatException("一次走行の記録行数が一致しません。");
-                // 選択中のログに補正列がなければ、一次も補正前で重ねて条件をそろえる。
+                // 選択中のログを補正できなければ、一次も補正前で重ねて条件をそろえる。
                 return new PrimaryOverlay(id, Course.Build(source, settings, rotation, Course.HasCorrected(log)), null, WhiteLine.Build(source));
             }
             catch (Exception error)

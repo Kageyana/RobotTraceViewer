@@ -15,6 +15,8 @@ namespace RobotTraceViewer
         [DataMember] public string Folder, Time, Speed, Gyro;
         [DataMember] public bool Diff, Radians, Shortcut, Match, Reverse;
         [DataMember] public bool GraphClick, ShowPrimary, ShowWhiteLine, ShowCorrected, ShowPlan, ShowError;
+        // Optional comparison for this session. Keep the saved file format unchanged.
+        internal bool LegacySlip;
         [DataMember] public int ShortcutWindow;
         [DataMember] public double Scale;
         [DataMember] public List<GraphSeries>[] Graphs;

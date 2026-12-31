@@ -155,22 +155,27 @@ namespace RobotTraceViewer
     internal sealed class Course
     {
         private const string RecordedAngleColumn = "imuAngle_Z";
+        public readonly SensorTrajectory.Result Sensor;
         public readonly double[] Time, Speed, Distance, X, Y;
-        public readonly string TimeEquation, SpeedEquation, AngularSource;
+        public readonly string TimeEquation, SpeedEquation, AngularSource, CorrectionInfo;
         public readonly bool UsesRecordedAngle;
         private const string CorrectedX = "xCorrected", CorrectedY = "yCorrected";
 
         private Course(double[] time, double[] speed, double[] distance, double[] x, double[] y,
-            string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle)
+            string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle, string correctionInfo, SensorTrajectory.Result sensor)
         {
             Time = time; Speed = speed; Distance = distance; X = x; Y = y;
             TimeEquation = timeEquation;
             SpeedEquation = speedEquation;
             UsesRecordedAngle = usesRecordedAngle;
+            CorrectionInfo = correctionInfo;
+            Sensor = sensor;
             AngularSource = usesRecordedAngle ? RecordedAngleColumn : gyroEquation;
         }
 
-        public static bool HasCorrected(LogData log) { return log.Has(CorrectedX) && log.Has(CorrectedY); }
+        public static bool HasCorrected(LogData log) { return HasStoredCorrection(log) || WheelTrajectory.Available(log); }
+
+        public static bool HasStoredCorrection(LogData log) { return log.Has(CorrectedX) && log.Has(CorrectedY); }
 
         // 機体がPATH系走行で追従した計画経路の、各行に対応する点。記録がなければfalse。
         public static bool ReadPlan(LogData log, double rotationDegrees, out double[] x, out double[] y)
@@ -259,9 +264,32 @@ namespace RobotTraceViewer
                 x[i] = px; y[i] = py;
                 oldHeading = heading; oldDistance = distance[i];
             }
+            string correctionInfo = null;
+            SensorTrajectory.Result sensor = null;
             if (allowCorrected && settings.ShowCorrected && HasCorrected(log))
-                Rotate(log.Column(CorrectedX), log.Column(CorrectedY), rotation, x, y);
-            return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null);
+            {
+                if (HasStoredCorrection(log))
+                    Rotate(log.Column(CorrectedX), log.Column(CorrectedY), rotation, x, y);
+                else
+                {
+                    string reason = "IMUの記録または校正情報が不足";
+                    if (settings.LegacySlip) reason = "手動選択";
+                    else if (SensorTrajectory.Available(log))
+                    {
+                        try { sensor = SensorTrajectory.Estimate(log); }
+                        catch (ArithmeticException) { reason = "センサーの推定値または時刻が範囲外"; }
+                    }
+                    if (sensor != null)
+                    {
+                        Rotate(sensor.X, sensor.Y, rotation, x, y);
+                        correctionInfo = sensor.Clock.Description;
+                    }
+                    else
+                        correctionInfo = "従来の係数補正（" + reason + "） " +
+                            WheelTrajectory.Integrate(log, rotation, x, y);
+                }
+            }
+            return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null, correctionInfo, sensor);
         }
 
         public static double[] ReadTime(LogData log, string expression, out string applied)
@@ -293,7 +321,7 @@ namespace RobotTraceViewer
             return Equation.Compile(applied).Evaluate(log, null);
         }
 
-        private static double[] Unwrap(double[] raw)
+        internal static double[] Unwrap(double[] raw)
         {
             if (raw == null) return null;
             double[] result = null;
@@ -310,7 +338,7 @@ namespace RobotTraceViewer
                 }
                 if (result != null) result[i] = next + offset;
             }
-            return result;
+            return result ?? raw;
         }
 
         public static int NearestTime(double[] time, double target)
