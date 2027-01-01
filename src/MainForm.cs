@@ -179,9 +179,8 @@ namespace RobotTraceViewer
 
         private Control BuildToolbar()
         {
-            var table = Table(9, 1);
+            var table = Table(8, 1);
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 93));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 91));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 77));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 72));
@@ -190,8 +189,7 @@ namespace RobotTraceViewer
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
             table.Controls.Add(Button("フォルダ", async () => await PickFolder()), 0, 0);
-            table.Controls.Add(Button("CSVを開く", async () => await PickFile()), 1, 0);
-            table.Controls.Add(Button("再読込", async () => await OpenDirectory(settings.Folder, log == null ? null : log.Path, settings)), 2, 0);
+            table.Controls.Add(Button("再読込", async () => await OpenDirectory(settings.Folder, log == null ? null : log.Path, settings)), 1, 0);
             modeFilter.Dock = DockStyle.Fill;
             modeFilter.AccessibleName = "走行モードで絞り込む";
             modeFilter.Items.Add(AllModes);
@@ -200,7 +198,7 @@ namespace RobotTraceViewer
                 if (updating) return;
                 UpdateList(items.Find(x => log != null && SamePath(x.Path, log.Path)));
             };
-            table.Controls.Add(modeFilter, 3, 0);
+            table.Controls.Add(modeFilter, 2, 0);
             runList.Dock = DockStyle.Fill;
             runList.DropDownWidth = 515;
             runList.AccessibleName = "走行ログの一覧";
@@ -213,15 +211,15 @@ namespace RobotTraceViewer
                 UpdateLogNavigation();
                 await LoadSelectedLog();
             };
-            table.Controls.Add(runList, 4, 0);
-            table.Controls.Add(previousLog, 5, 0);
-            table.Controls.Add(nextLog, 6, 0);
+            table.Controls.Add(runList, 3, 0);
+            table.Controls.Add(previousLog, 4, 0);
+            table.Controls.Add(nextLog, 5, 0);
             runTime.Dock = DockStyle.Fill;
             runTime.AutoSize = false;
             runTime.AutoEllipsis = true;
-            table.Controls.Add(runTime, 7, 0);
+            table.Controls.Add(runTime, 6, 0);
             folderText.LinkClicked += (s, e) => { if (e.Button == MouseButtons.Left) CopyFolderPath(); };
-            table.Controls.Add(folderText, 8, 0);
+            table.Controls.Add(folderText, 7, 0);
             UpdateLogNavigation();
             return table;
         }
@@ -877,19 +875,6 @@ namespace RobotTraceViewer
             {
                 if (Directory.Exists(settings.Folder)) file.SelectedPath = settings.Folder;
                 if (file.ShowDialog(this) == DialogResult.OK) await OpenDirectory(file.SelectedPath, null, settings);
-            }
-        }
-
-        private async Task PickFile()
-        {
-            if (busy) return;
-            using (var file = new OpenFileDialog {
-                Filter = "走行ログ (*.csv)|*.csv", InitialDirectory = settings.Folder, Multiselect = true
-            })
-            {
-                if (file.ShowDialog(this) != DialogResult.OK) return;
-                if (file.FileNames.Length == 1) await OpenFile(file.FileName);
-                else await AddComparisonFiles(file.FileNames, false);
             }
         }
 
