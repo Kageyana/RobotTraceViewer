@@ -364,15 +364,17 @@ namespace RobotTraceViewer
                 await UpdateCourse(settings, rotation);
             };
             var headingMethods = new ContextMenuStrip();
-            var autoHeading = new ToolStripMenuItem("自動（白線と交差点を統合）");
+            var autoHeading = new ToolStripMenuItem("自動（白線の方向・横位置と交差点）");
+            var previousAuto = new ToolStripMenuItem("従来の自動（白線方向と交差点を統合）");
             var shortHeading = new ToolStripMenuItem("短い直線の横位置を推定＋交差点照合");
             var crossingHeading = new ToolStripMenuItem("白線方向と交差点を照合");
             var checkedLine = new ToolStripMenuItem("発進時の白線方向を照合");
             var previousHeading = new ToolStripMenuItem("従来の角度補正");
-            headingMethods.Items.AddRange(new ToolStripItem[] {autoHeading, crossingHeading, checkedLine, previousHeading, shortHeading});
+            headingMethods.Items.AddRange(new ToolStripItem[] {autoHeading, crossingHeading, checkedLine, previousHeading, shortHeading, previousAuto});
             headingMethods.Opening += (s, e) => {
                 e.Cancel = busy || log == null || !showHeading.Enabled;
-                autoHeading.Checked = settings.AutoHeading;
+                autoHeading.Checked = settings.AutoHeading && !settings.PreviousAuto;
+                previousAuto.Checked = settings.AutoHeading && settings.PreviousAuto;
                 shortHeading.Checked = settings.LearnLateral && !settings.LegacyHeading && !settings.SkipCrossings;
                 crossingHeading.Checked = settings.ManualCrossings && !settings.LegacyHeading && !settings.SkipCrossings && !settings.LearnLateral;
                 checkedLine.Checked = !settings.LegacyHeading && settings.SkipCrossings;
@@ -380,6 +382,7 @@ namespace RobotTraceViewer
             };
             headingMethods.ItemClicked += async (s, e) => {
                 if (busy || updating) return;
+                settings.PreviousAuto = e.ClickedItem == previousAuto;
                 settings.ManualCrossings = e.ClickedItem == crossingHeading;
                 settings.LearnLateral = e.ClickedItem == shortHeading;
                 settings.LegacyHeading = e.ClickedItem == previousHeading;
@@ -1229,7 +1232,7 @@ namespace RobotTraceViewer
                 showCorrected.Visible = log != null;
                 showCorrected.Checked = showCorrected.Enabled && settings.ShowCorrected;
                 var adjustment = course == null ? null : course.Adjustment;
-                showHeading.Text = settings.AutoHeading ? "角度補正（自動）" : "角度補正";
+                showHeading.Text = settings.AutoHeading ? (settings.PreviousAuto ? "角度補正（旧自動）" : "角度補正（自動）") : "角度補正";
                 showHeading.Visible = log != null && adjustment != null;
                 showHeading.Enabled = adjustment != null && adjustment.Available;
                 showHeading.Checked = showHeading.Enabled && settings.ShowHeading;
@@ -1512,7 +1515,7 @@ namespace RobotTraceViewer
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
                 Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
                 ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, ShowHeading = settings.ShowHeading, LegacySlip = settings.LegacySlip, LegacyHeading = settings.LegacyHeading, SkipCrossings = settings.SkipCrossings, LearnLateral = settings.LearnLateral,
-                ManualCrossings = settings.ManualCrossings, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
+                PreviousAuto = settings.PreviousAuto, ManualCrossings = settings.ManualCrossings, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
             };
             for (int i = 0; i < 3; i++)
             {

@@ -76,6 +76,11 @@ namespace RobotTraceViewer
                 }
                 int count=pairs.Count/2;
                 if (count<3 || longPairs<2) return "一意に照合できる交差点が3組未満、または再通過の間隔が短すぎます。";
+                if (refineGoal)
+                {
+                    // 横位置の更新時に、照合済みの組の相対位置変化を制限する。
+                    foreach (Crossing c in pairs) crossingRows.Add(line.Lower(c.Distance)-1);
+                }
                 const double noiseMm=8;
                 if (energy<=count*noiseMm*noiseMm) return "再通過差が観測のばらつきの範囲内です。";
 

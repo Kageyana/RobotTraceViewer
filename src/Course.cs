@@ -270,7 +270,9 @@ namespace RobotTraceViewer
             SensorTrajectory.Result sensor = null;
             bool stored = allowCorrected && settings.ShowCorrected && HasStoredCorrection(log);
             var adjustment = allowHeading && !stored ? new WhiteLine.HeadingAdjustment(log,
-                settings.LegacyHeading, settings.LearnLateral && !settings.SkipCrossings, settings.AutoHeading) : null;
+                settings.LegacyHeading, settings.LearnLateral && !settings.SkipCrossings, settings.AutoHeading,
+                settings.AutoHeading && !settings.PreviousAuto && settings.ShowHeading && settings.ShowCorrected &&
+                allowCorrected && !settings.LegacySlip && SensorTrajectory.Available(log)) : null;
             if (allowCorrected && settings.ShowCorrected && HasCorrected(log))
             {
                 if (HasStoredCorrection(log))
@@ -299,6 +301,8 @@ namespace RobotTraceViewer
                 else adjustment.Apply(sensor.X, sensor.Y, sensor.Heading);
                 if (!settings.LegacyHeading && !settings.SkipCrossings)
                     adjustment.RefineCrossings(log, sensor);
+                if (settings.AutoHeading && !settings.PreviousAuto)
+                    adjustment.RefineGoal(log, sensor);
             }
             if (sensor != null) Rotate(sensor.X, sensor.Y, rotation, x, y);
             return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null, correctionInfo, sensor, adjustment);

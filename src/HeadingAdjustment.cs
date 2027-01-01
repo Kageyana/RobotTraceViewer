@@ -38,9 +38,10 @@ namespace RobotTraceViewer
             Anchor? measuredGoal;
             string startInfo;
 
-            public HeadingAdjustment(LogData log, bool legacy=false, bool learnLateral=false, bool integrate=false)
+            public HeadingAdjustment(LogData log, bool legacy=false, bool learnLateral=false, bool integrate=false, bool refine=false)
             {
                 automatic=integrate && !legacy;
+                refineGoal=automatic && refine && LogItem.Mode(log.Meta)=="PRIMARY";
                 Description = "積算角度、車輪距離、ラインセンサまたは校正情報が不足しています。";
                 if (!WheelTrajectory.Available(log)) return;
                 time = Course.Unwrap(log.Column("cntlog"));
@@ -62,6 +63,8 @@ namespace RobotTraceViewer
                         Description = "スタート直後に白線の方向が安定した区間がありません。";
                         return;
                     }
+                    if (refineGoal && measuredGoal.HasValue && anchors.Count==2 && initial.Count==0 && startLength>=100)
+                        CaptureWindows(log,100);
                     double start = anchors[0].Angle;
                     string drift = anchors.Count==1 ? "推定できず" : string.Format(CultureInfo.InvariantCulture,
                         "{0:+0.00;-0.00;0.00}°（直線{1}か所）",(anchors[anchors.Count-1].Angle-start)/Rad,anchors.Count-1);
@@ -326,6 +329,11 @@ namespace RobotTraceViewer
                     double weight=Math.Min(ValidateGain(blocks,0,half,length,late),
                         ValidateGain(blocks,half,blocks.Count,length,early));
                     if (!(weight>0)) return "前後半を入れ替えた検証で方向の改善を確認できません。";
+                    // 前後半の両方で部分反映を上回る場合だけ、推定値をそのまま使う。
+                    if (refineGoal && final.Count>0 &&
+                        ValidateGain(blocks,0,half,length,late)>ValidateGain(blocks,0,half,length,1+weight*(late-1)) &&
+                        ValidateGain(blocks,half,blocks.Count,length,early)>ValidateGain(blocks,half,blocks.Count,length,1+weight*(early-1)))
+                        weight=1;
                     startInfo+=string.Format(CultureInfo.InvariantCulture,
                         "　横位置の係数 {0:F3} を別区間で検証し、{1:F0}%反映しました。",gain,100*weight);
                     gain=1+weight*(gain-1);
@@ -352,6 +360,7 @@ namespace RobotTraceViewer
                 {
                     if (!Straight(0,length,true,out start)) continue;
                     // 短い区間では1 mmの観測差が角度に大きく影響する。
+                    startLength=length;
                     start.Angle*=Math.Min(1,length/150.0);
                     startInfo=string.Format("開始直後の {0} mm を使いました。",length);
                     if (legacy) startInfo="従来方式　"+startInfo;
@@ -366,6 +375,7 @@ namespace RobotTraceViewer
                                 "発進直後の {0} mm で白線の向きを3区間で照合しました。従来の推定は {1} mm で {2:F2}° です。",
                                 span,length,start.Angle/Rad);
                             start=extended;
+                            startLength=span;
                             ExtendedStart=true;
                             break;
                         }
@@ -374,6 +384,7 @@ namespace RobotTraceViewer
                     {
                         if (length<150 && !ExtendedStart)
                         {
+                            if (refineGoal) CaptureWindows(log,length);
                             string reason=ShortHeading(log,length,ref start);
                             if (reason!=null) startInfo+="　横位置の推定なし　"+reason;
                         }

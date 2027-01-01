@@ -22,6 +22,7 @@ namespace RobotTraceViewer
         [DataMember] public bool LearnLateral;
         // 旧設定で個別の方式が指定されている場合はその選択を残す。
         [DataMember] public bool ManualCrossings;
+        [DataMember] public bool PreviousAuto;
         public bool AutoHeading { get { return !ManualCrossings && !LearnLateral && !LegacyHeading && !SkipCrossings; } }
         [DataMember] public int ShortcutWindow;
         [DataMember] public double Scale;
