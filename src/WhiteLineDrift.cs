@@ -117,7 +117,7 @@ namespace RobotTraceViewer
         struct Crossing
         {
             public Vec Position, Direction;
-            public double Distance;
+            public double Distance, Spread;
         }
 
         // courseMarker=3の発報位置をそのまま使わず、外側6素子が横断線を捉えた位置を求める。
@@ -157,7 +157,7 @@ namespace RobotTraceViewer
                 Sample a = Samples[ix-1], b = Samples[ix];
                 if (b.Distance <= a.Distance || Math.Abs(b.Angle-s.Angle) > 5*Rad) continue;
                 double t = (d-a.Distance)/(b.Distance-a.Distance);
-                list.Add(new Crossing { Distance=d, Direction=Vec.Forward(a.Angle+(b.Angle-a.Angle)*t),
+                list.Add(new Crossing { Distance=d, Spread=high-low, Direction=Vec.Forward(a.Angle+(b.Angle-a.Angle)*t),
                     Position=a.Point*(1-t)+b.Point*t });
                 if (list.Count > 256) return new List<Crossing>();
             }

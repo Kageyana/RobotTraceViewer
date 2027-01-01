@@ -7,12 +7,17 @@ namespace RobotTraceViewer
     internal sealed partial class WhiteLine
     {
         // 既存の白線復元と素子位置・観測判定だけを共有する。一次や計画の座標は参照しない。
-        internal sealed class HeadingAdjustment
+        internal sealed partial class HeadingAdjustment
         {
             struct Point
             {
                 public double Distance, Time, Weight, Yaw;
-                public Vec Position;
+                public Vec Position, Detector;
+                public double Lateral;
+                public Vec Projected(double gain)
+                {
+                    return gain==1 ? Position : Position+Vec.Forward(Yaw).Right*((gain-1)*Lateral);
+                }
             }
 
             struct Anchor
@@ -27,8 +32,15 @@ namespace RobotTraceViewer
             public string Description { get; private set; }
             public bool Available { get { return anchors.Count != 0; } }
 
-            public HeadingAdjustment(LogData log)
+            public bool ExtendedStart { get; private set; }
+            public bool ShortAdjusted { get; private set; }
+            readonly bool automatic;
+            Anchor? measuredGoal;
+            string startInfo;
+
+            public HeadingAdjustment(LogData log, bool legacy=false, bool learnLateral=false, bool integrate=false)
             {
+                automatic=integrate && !legacy;
                 Description = "積算角度、車輪距離、ラインセンサまたは校正情報が不足しています。";
                 if (!WheelTrajectory.Available(log)) return;
                 time = Course.Unwrap(log.Column("cntlog"));
@@ -44,7 +56,7 @@ namespace RobotTraceViewer
                     line.TotalThreshold=Math.Min(1200,line.TotalThreshold);
                     bool motor;
                     if (!Project(log,line,adc,out motor)) return;
-                    FindAnchors(log);
+                    FindAnchors(log,legacy,automatic || (learnLateral && !legacy));
                     if (!Available)
                     {
                         Description = "スタート直後に白線の方向が安定した区間がありません。";
@@ -55,7 +67,11 @@ namespace RobotTraceViewer
                         "{0:+0.00;-0.00;0.00}°（直線{1}か所）",(anchors[anchors.Count-1].Angle-start)/Rad,anchors.Count-1);
                     Summary = string.Format(CultureInfo.InvariantCulture,
                         "開始 {0:+0.00;-0.00;0.00}°　ドリフト {1}",start/Rad,drift);
-                    Description = Summary + (motor ? "　電流・電圧で重み付け" : "　電流・電圧の重みなし");
+                    if (ShortAdjusted) Summary = "短区間　" + Summary;
+                    if (ExtendedStart) Summary = "白線　" + Summary;
+                    Description = Summary + Environment.NewLine + startInfo +
+                        (anchors.Count==1 ? "　同方向の再通過直線を確認できません。" : "") +
+                        (motor ? "　電流・電圧で重み付け" : "　電流・電圧の重みなし");
                 }
                 catch (FormatException) { anchors.Clear(); Description="ラインセンサの記録または校正情報が不正です。"; }
                 finally { points=null; }
@@ -94,7 +110,7 @@ namespace RobotTraceViewer
                     }
                     Vec v=Vec.Forward(h);
                     points[i]=new Point { Distance=d, Time=time[i], Yaw=h, Weight=1/(1+penalty),
-                        Position=axle+v*p.Y+v.Right*p.X };
+                        Detector=axle+v*Front[4], Lateral=p.X, Position=axle+v*p.Y+v.Right*p.X };
                 }
                 return true;
             }
@@ -112,7 +128,7 @@ namespace RobotTraceViewer
             }
 
             // 回帰の傾きは車体方位でなく、車軸から見た白線観測点を地上へ移して求める。
-            bool Straight(double from, double to, bool start, out Anchor result)
+            bool Straight(double from, double to, bool start, out Anchor result, bool allowSteering=false, double gain=1)
             {
                 result=new Anchor();
                 int lo=Lower(from), hi=Lower(to);
@@ -126,11 +142,11 @@ namespace RobotTraceViewer
                     if (p.Distance-last>35 || Math.Cos(p.Yaw)<.90) return false;
                     last=p.Distance;
                     low=Math.Min(low,p.Yaw); high=Math.Max(high,p.Yaw);
-                    w+=p.Weight; t+=p.Time*p.Weight; yaw+=Math.Sin(p.Yaw)*p.Weight; center+=p.Position*p.Weight;
+                    w+=p.Weight; t+=p.Time*p.Weight; yaw+=Math.Sin(p.Yaw)*p.Weight; center+=p.Projected(gain)*p.Weight;
                     used++;
                 }
                 double span=to-from;
-                if (used<10 || used<.75*(hi-lo) || to-last>25 || high-low>(start?2.5:10)*Rad) return false;
+                if (used<10 || used<.75*(hi-lo) || to-last>25 || high-low>(start ? (allowSteering ? 6 : 2.5) : 10)*Rad) return false;
                 center*=1/w;
                 // 終点の前後位置や周回長は固定しない。遠くの別の直線は使わない。
                 if (!start && (Math.Abs(center.X)>Math.Min(400,60+.007*to) ||
@@ -139,12 +155,13 @@ namespace RobotTraceViewer
                 for (int i=lo;i<hi;i++)
                 {
                     Point p=points[i];
-                    Vec v=p.Position-center;
+                    Vec v=p.Projected(gain)-center;
                     xx+=p.Weight*v.X*v.X; yy+=p.Weight*v.Y*v.Y; xy+=p.Weight*v.X*v.Y;
                 }
                 if (yy<w*span*span/30) return false;
                 double slope=xy/yy, rms=Math.Sqrt(Math.Max(0,(xx-slope*xy)/w));
                 if (Math.Abs(slope)>(start ? .12 : .30) || rms>Math.Min(span>=400 ? 2.5 : 1.25,.011*span)) return false;
+                if (allowSteering && rms>1) return false;
                 result.Time=t/w;
                 result.Angle=-Math.Atan(slope);
                 result.Scatter=Math.Max(.5,rms)*2/span;
@@ -158,7 +175,175 @@ namespace RobotTraceViewer
                 return true;
             }
 
-            void FindAnchors(LogData log)
+            // 発進時に車体の向きが変わっても、前方の観測点が直線上に並ぶ場合がある。
+            // 先頭を除く長さを変えて傾きを照合し、操舵後に車体方位が安定したか確かめる。
+            bool SettledStart(int length, out Anchor full)
+            {
+                Anchor trimmed, tail;
+                double arm=Front[4];
+                if (!Straight(0,length,true,out full,true) ||
+                    !Straight(arm/2,length,true,out trimmed,true) ||
+                    !Straight(arm,length,true,out tail)) return false;
+                if (Math.Abs(full.Angle-trimmed.Angle)>.75*Rad ||
+                    Math.Abs(full.Angle-tail.Angle)>.75*Rad ||
+                    Math.Abs(trimmed.Angle-tail.Angle)>.75*Rad) return false;
+                double sum=0, weight=0;
+                int end=Lower(length);
+                for (int i=Lower(arm);i<end;i++)
+                {
+                    Point p=points[i];
+                    sum+=p.Weight*p.Yaw;
+                    weight+=p.Weight;
+                }
+                if (weight<=0 || Math.Abs(sum/weight+tail.Angle)>Rad) return false;
+                // 同じ観測を含むので、独立な測定として分散を縮めない。
+                full.Angle=Median(new List<double>{full.Angle,trimmed.Angle,tail.Angle});
+                return true;
+            }
+
+            // 中央付近の輝度重心から白線までの横距離を推定する係数を、同じ走行の直線で求める。
+            // 各区間で未知の白線の位置と傾きを除き、センサ先端の横移動と重心の変化を比較する。
+            bool BlockGain(int lo, int hi, double[] marker, out double gain)
+            {
+                gain=0;
+                int n=hi-lo;
+                if (n<50) return false;
+                double low=points[lo].Yaw, high=low, heading=0;
+                Vec center=new Vec();
+                double lateral=0;
+                for (int i=lo;i<hi;i++)
+                {
+                    Point p=points[i];
+                    if (p.Weight<=0 || marker[i]!=0 || Math.Abs(p.Lateral)>4) return false;
+                    low=Math.Min(low,p.Yaw); high=Math.Max(high,p.Yaw);
+                    heading+=p.Yaw; center+=p.Detector; lateral+=p.Lateral;
+                }
+                if (high-low>2.5*Rad) return false;
+                Vec dir=Vec.Forward(heading/n);
+                center*=1.0/n;
+                double ss=0,sx=0,sb=0,xx=0,xb=0,bb=0;
+                for (int i=lo;i<hi;i++)
+                {
+                    Point p=points[i];
+                    Vec delta=p.Detector-center;
+                    double s=delta.Dot(dir), x=delta.Dot(dir.Right), b=p.Lateral-lateral/n;
+                    ss+=s*s; sx+=s*x; sb+=s*b; xx+=x*x; xb+=x*b; bb+=b*b;
+                }
+                if (ss<n*400.0*400/30) return false;
+                xx-=sx*sx/ss; xb-=sx*sb/ss; bb-=sb*sb/ss;
+                if (bb<n*.01 || xx+2*xb+bb>n*.6*.6) return false;
+                gain=-xb/bb;
+                return Course.Finite(gain);
+            }
+
+            // 係数を求めた側と反対側の直線で、開始区間と同じ長さの窓を検証する。
+            // 窓と前後10 mmを除いた部分を方向の基準にする。角度はすべてラジアン。
+            struct LineFit
+            {
+                double sw,sx,sy,sxx,sxy;
+                public void Add(double x,double y)
+                {
+                    sw++; sx+=x; sy+=y; sxx+=x*x; sxy+=x*y;
+                }
+                public bool Angle(out double value)
+                {
+                    value=0;
+                    double den=sw*sxx-sx*sx;
+                    if (sw<10 || den<=0) return false;
+                    value=Math.Atan((sw*sxy-sx*sy)/den);
+                    return Course.Finite(value);
+                }
+            }
+
+            double ValidateGain(List<int> blocks,int first,int last,int length,double gain)
+            {
+                int count=0;
+                double before=0, after=0;
+                for (int j=first;j<last;j++)
+                {
+                    int lo=blocks[j];
+                    double left=Math.Floor(points[lo].Distance/400)*400;
+                    int hi=Lower(left+400);
+                    Vec origin=points[lo].Detector, dir=Vec.Forward(points[lo].Yaw);
+                    for (int offset=0;offset+length<=400;offset+=length+5)
+                    {
+                        LineFit reference=new LineFit(), basic=new LineFit(), adjusted=new LineFit();
+                        for (int i=lo;i<hi;i++)
+                        {
+                            Point p=points[i];
+                            Vec delta=p.Detector-origin;
+                            double s=delta.Dot(dir), x=delta.Dot(dir.Right);
+                            double d=p.Distance-left-offset;
+                            if (d< -10 || d>=length+10) reference.Add(s,x+p.Lateral);
+                            if (d<0 || d>=length) continue;
+                            basic.Add(s,x+p.Lateral);
+                            adjusted.Add(s,x+gain*p.Lateral);
+                        }
+                        double r,a,b;
+                        if (!reference.Angle(out r) || !basic.Angle(out a) || !adjusted.Angle(out b)) continue;
+                        before+=(a-r)*(a-r);
+                        after+=(b-r)*(b-r);
+                        count++;
+                    }
+                }
+                // 各半分で少なくとも4区間分の窓が必要。改善が弱いときは元の換算に近づける。
+                return count>=4*(400/(length+5)) && before>0 ? Math.Max(0,1-after/before) : 0;
+            }
+
+
+            string ShortHeading(LogData log,int length,ref Anchor start)
+            {
+                var marker=log.Column("courseMarker");
+                if (marker==null || Meta(log,"closureValid",0)!=1 || Meta(log,"emcStop",-1)!=0 ||
+                    Meta(log,"sgMarkerAtLogEnd",0)!=2 || Meta(log,"goalMarkerOnsetValid",0)!=1)
+                    return "1周の完走記録がありません。";
+                int last=Lower(length);
+                for (int i=0;i<last;i++)
+                    if (points[i].Weight<=0 || Math.Abs(points[i].Lateral)>4 || marker[i]!=0)
+                        return "開始直後の白線がセンサ中央で安定しません。";
+                var gains=new List<double>();
+                var blocks=new List<int>();
+                // 開始区間は係数推定から除く。距離の飛びがあっても記録行数に比例する回数で終了する。
+                for (int lo=Lower(400);lo<points.Length;)
+                {
+                    double end=(Math.Floor(points[lo].Distance/400)+1)*400;
+                    if (end>points[points.Length-1].Distance) break;
+                    int hi=Lower(end);
+                    double k;
+                    if (BlockGain(lo,hi,marker,out k)) { gains.Add(k); blocks.Add(lo); }
+                    lo=Math.Max(hi,lo+1);
+                }
+                int half=gains.Count/2;
+                if (half<4) return "係数を推定できる直線が8区間未満です。";
+                double early=Median(gains.GetRange(0,half)), late=Median(gains.GetRange(half,gains.Count-half));
+                double gain=Median(gains);
+                if (gain<.1 || gain>.9 || Math.Abs(early-late)>.20 ||
+                    Median(gains.ConvertAll(x=>Math.Abs(x-gain)))>.15)
+                    return "直線から求めた横位置の係数が範囲外か、区間ごとの差が大きすぎます。";
+                if (automatic)
+                {
+                    // 前後半の推定誤差の改善率のうち小さい側だけを反映する。
+                    double weight=Math.Min(ValidateGain(blocks,0,half,length,late),
+                        ValidateGain(blocks,half,blocks.Count,length,early));
+                    if (!(weight>0)) return "前後半を入れ替えた検証で方向の改善を確認できません。";
+                    startInfo+=string.Format(CultureInfo.InvariantCulture,
+                        "　横位置の係数 {0:F3} を別区間で検証し、{1:F0}%反映しました。",gain,100*weight);
+                    gain=1+weight*(gain-1);
+                }
+                Anchor candidate;
+                if (!Straight(0,length,true,out candidate,false,gain)) return "換算後の白線が直線の条件を満たしません。";
+                candidate.Angle*=length/150.0;
+                if (Math.Abs(candidate.Angle-start.Angle)>Rad) return "開始方位の変更が1°を超えます。";
+                startInfo+=string.Format(CultureInfo.InvariantCulture,
+                    "　直線{0}区間、横位置の係数 {1:F3}、開始 {2:+0.00;-0.00;0.00}° → {3:+0.00;-0.00;0.00}°",
+                    gains.Count,gain,start.Angle/Rad,candidate.Angle/Rad);
+                start=candidate;
+                ShortAdjusted=true;
+                return null;
+            }
+
+
+            void FindAnchors(LogData log, bool legacy, bool learnLateral)
             {
                 double end=points[points.Length-1].Distance;
                 if (end<350) return;
@@ -168,6 +353,32 @@ namespace RobotTraceViewer
                     if (!Straight(0,length,true,out start)) continue;
                     // 短い区間では1 mmの観測差が角度に大きく影響する。
                     start.Angle*=Math.Min(1,length/150.0);
+                    startInfo=string.Format("開始直後の {0} mm を使いました。",length);
+                    if (legacy) startInfo="従来方式　"+startInfo;
+                    else if (length<150)
+                    {
+                        startInfo+="長い区間で白線方向の一致または車体方位の安定を確認できません。";
+                        foreach (int span in new[]{350,280,210})
+                        {
+                            Anchor extended;
+                            if (!SettledStart(span,out extended)) continue;
+                            startInfo=string.Format(CultureInfo.InvariantCulture,
+                                "発進直後の {0} mm で白線の向きを3区間で照合しました。従来の推定は {1} mm で {2:F2}° です。",
+                                span,length,start.Angle/Rad);
+                            start=extended;
+                            ExtendedStart=true;
+                            break;
+                        }
+                    }
+                    if (learnLateral)
+                    {
+                        if (length<150 && !ExtendedStart)
+                        {
+                            string reason=ShortHeading(log,length,ref start);
+                            if (reason!=null) startInfo+="　横位置の推定なし　"+reason;
+                        }
+                        else startInfo+="　開始方位に長い直線を使えるため、短区間の推定は不要です。";
+                    }
                     anchors.Add(start);
                     break;
                 }
@@ -221,6 +432,7 @@ namespace RobotTraceViewer
                 if (seconds<.8 || Math.Abs(delta)>Math.Min(12,1.25+.45*seconds)*Rad) return;
                 if (goal)
                 {
+                    measuredGoal=a;
                     // 短い走行では終端の観測誤差がドリフトより大きくなり得る。
                     // 0.25°/秒は補正を弱める目安で、ジャイロの校正値には使わない。
                     double drift=.25*seconds*Rad;

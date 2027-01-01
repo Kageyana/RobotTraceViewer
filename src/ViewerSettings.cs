@@ -17,6 +17,12 @@ namespace RobotTraceViewer
         [DataMember] public bool GraphClick, ShowPrimary, ShowWhiteLine, ShowCorrected, ShowHeading, ShowPlan, ShowError;
         // Optional comparison for this session. Keep the saved file format unchanged.
         internal bool LegacySlip;
+        [DataMember] public bool LegacyHeading;
+        [DataMember] public bool SkipCrossings;
+        [DataMember] public bool LearnLateral;
+        // 旧設定で個別の方式が指定されている場合はその選択を残す。
+        [DataMember] public bool ManualCrossings;
+        public bool AutoHeading { get { return !ManualCrossings && !LearnLateral && !LegacyHeading && !SkipCrossings; } }
         [DataMember] public int ShortcutWindow;
         [DataMember] public double Scale;
         [DataMember] public List<GraphSeries>[] Graphs;

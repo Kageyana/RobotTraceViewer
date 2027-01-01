@@ -57,6 +57,10 @@ namespace RobotTraceViewer
             }
             return l;
         }
+        internal static void SolvePositive(double[] matrix,double[] rhs)
+        {
+            Solve(Factor(matrix,rhs.Length),rhs);
+        }
         static void Solve(double[] l,double[] b)
         {
             int n=b.Length;
