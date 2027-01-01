@@ -50,6 +50,7 @@ namespace RobotTraceViewer
         private readonly CoursePlot coursePlot = new CoursePlot();
         private readonly CheckBox showPrimary = Check("一次走行");
         private readonly CheckBox showWhiteLine = Check("復元白線");
+        private readonly CheckBox showHeading = Check("角度補正");
         private readonly CheckBox showCorrected = Check("補正後");
         private readonly CheckBox showPlan = Check("計画");
         private readonly CheckBox showError = Check("横ずれ");
@@ -72,6 +73,7 @@ namespace RobotTraceViewer
         private readonly TableLayoutPanel split = new TableLayoutPanel();
         private readonly TabControl tabs = new TabControl();
         private readonly Label status = Label("", Palette.Muted);
+        private readonly Label headingInfo = Label("", Palette.Cyan);
         private readonly Label loaded = Label("ログ未選択", Palette.Text);
         private readonly Label position = Label("—", Palette.Text);
         private readonly Label runTime = Label("走行タイム  —", Palette.Text);
@@ -250,10 +252,18 @@ namespace RobotTraceViewer
         {
             var table = Table(1, 4);
             table.Margin = new Padding(0, 0, 8, 0);
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
+            var top = Table(1, 2);
+            top.RowStyles.Add(new RowStyle(SizeType.Absolute, 29));
+            top.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var caption = Table(3, 1);
+            caption.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            caption.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            caption.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            top.Controls.Add(caption, 0, 0);
             var header = Table(8, 1);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -264,7 +274,7 @@ namespace RobotTraceViewer
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
             loaded.Dock = DockStyle.Fill; loaded.AutoSize = false; loaded.AutoEllipsis = true;
-            header.Controls.Add(loaded, 0, 0);
+            caption.Controls.Add(loaded, 0, 0);
             showPrimary.Visible = false;
             showPrimary.Anchor = AnchorStyles.Left;
             showPrimary.ForeColor = Palette.Primary;
@@ -341,8 +351,26 @@ namespace RobotTraceViewer
 
             toolTip.SetToolTip(showPlan, "機体が追従しようとした計画経路を赤線で重ねます");
             toolTip.SetToolTip(showError, "計画経路からの横ずれを、選択中の周だけ10倍の長さの矢印で示します");
+            showHeading.Visible = false;
+            showHeading.Anchor = AnchorStyles.Left;
+            showHeading.CheckedChanged += async (s, e) => {
+                if (updating) return;
+                if (busy)
+                {
+                    updating = true;
+                    showHeading.Checked = settings.ShowHeading && showHeading.Enabled;
+                    updating = false;
+                    return;
+                }
+                settings.ShowHeading = showHeading.Checked;
+                await UpdateCourse(settings, rotation);
+            };
+            caption.Controls.Add(showHeading, 2, 0);
+            headingInfo.Anchor = AnchorStyles.Left;
+            caption.Controls.Add(headingInfo, 1, 0);
             header.Controls.Add(rotate, 7, 0);
-            table.Controls.Add(header, 0, 0);
+            top.Controls.Add(header, 0, 1);
+            table.Controls.Add(top, 0, 0);
 
             coursePlot.Dock = DockStyle.Fill;
             coursePlot.RowSelected += SelectRow;
@@ -1189,6 +1217,14 @@ namespace RobotTraceViewer
                 showCorrected.Enabled = log != null && unavailable == null;
                 showCorrected.Visible = log != null;
                 showCorrected.Checked = showCorrected.Enabled && settings.ShowCorrected;
+                var adjustment = course == null ? null : course.Adjustment;
+                showHeading.Visible = log != null && adjustment != null;
+                showHeading.Enabled = adjustment != null && adjustment.Available;
+                showHeading.Checked = showHeading.Enabled && settings.ShowHeading;
+                headingInfo.Text = showHeading.Checked ? adjustment.Summary : adjustment != null && !adjustment.Available ? "推定不可" : "";
+                toolTip.SetToolTip(headingInfo, adjustment == null ? "" : adjustment.Description);
+                toolTip.SetToolTip(showHeading, adjustment == null ? "" :
+                    (showHeading.Checked ? "適用中　" : "未適用　") + adjustment.Description);
                 showPlan.Visible = data != null && data.PlanX != null;
                 showPlan.Checked = settings.ShowPlan;
                 pathError = data == null || data.PlanX == null ? null : log.Column("pathErrorY_mm");
@@ -1463,7 +1499,7 @@ namespace RobotTraceViewer
                 Gyro = gyroFormula.Text.Trim(), Diff = diff.Checked, Radians = radians.Checked, Reverse = reverse.Checked,
                 GraphClick = graphClick.Checked, Shortcut = shortcut.Checked, ShortcutWindow = (int)window.Value,
                 Scale = (double)gyroScale.Value, Match = settings.Match, ShowPrimary = settings.ShowPrimary,
-                ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, LegacySlip = settings.LegacySlip, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
+                ShowWhiteLine = settings.ShowWhiteLine, ShowCorrected = settings.ShowCorrected, ShowHeading = settings.ShowHeading, LegacySlip = settings.LegacySlip, ShowPlan = settings.ShowPlan, ShowError = settings.ShowError, Graphs = settings.Graphs
             };
             for (int i = 0; i < 3; i++)
             {
@@ -1486,7 +1522,8 @@ namespace RobotTraceViewer
                 if (IsDisposed) return;
                 settings = candidate; rotation = angle;
                 Display(data, false, true);
-                Report("軌跡と表示設定を更新しました。", false);
+                Report(course != null && showHeading.Checked ? "角度補正　" + course.Adjustment.Description :
+                      "軌跡と表示設定を更新しました。", false);
             });
         }
 
@@ -1743,7 +1780,7 @@ namespace RobotTraceViewer
             Log = log;
             Course = Course.Build(log, settings, rotation);
             Course.ReadPlan(log, rotation, out PlanX, out PlanY);
-            Primary = PrimaryOverlay.Read(log, settings, rotation);
+            Primary = PrimaryOverlay.Read(log, settings, rotation, Course.Adjustment != null && Course.Adjustment.Available);
             Line = Primary == null ? WhiteLine.Build(log) : Primary.Line;
             Left = settings.Analysis[0].Apply(log);
             Right = settings.Analysis[1].Apply(log);
@@ -1781,7 +1818,7 @@ namespace RobotTraceViewer
                 NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out number) ? number : -1;
         }
 
-        public static PrimaryOverlay Read(LogData log, ViewerSettings settings, double rotation)
+        public static PrimaryOverlay Read(LogData log, ViewerSettings settings, double rotation, bool allowHeading)
         {
             // 自動走行の一次ログは自分自身の番号を持つ。SLIPの参照先も一次番号で決める。
             string mode = LogItem.Mode(log.Meta);
@@ -1799,7 +1836,7 @@ namespace RobotTraceViewer
                 if (source.Meta.ContainsKey("logExpectedRows") && ReadNumber(source, "logExpectedRows") != source.Count)
                     throw new FormatException("一次走行の記録行数が一致しません。");
                 // 選択中のログを補正できなければ、一次も補正前で重ねて条件をそろえる。
-                return new PrimaryOverlay(id, Course.Build(source, settings, rotation, Course.HasCorrected(log)), null, WhiteLine.Build(source));
+                return new PrimaryOverlay(id, Course.Build(source, settings, rotation, Course.HasCorrected(log), allowHeading), null, WhiteLine.Build(source));
             }
             catch (Exception error)
             {

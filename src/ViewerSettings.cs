@@ -14,7 +14,7 @@ namespace RobotTraceViewer
     {
         [DataMember] public string Folder, Time, Speed, Gyro;
         [DataMember] public bool Diff, Radians, Shortcut, Match, Reverse;
-        [DataMember] public bool GraphClick, ShowPrimary, ShowWhiteLine, ShowCorrected, ShowPlan, ShowError;
+        [DataMember] public bool GraphClick, ShowPrimary, ShowWhiteLine, ShowCorrected, ShowHeading, ShowPlan, ShowError;
         // Optional comparison for this session. Keep the saved file format unchanged.
         internal bool LegacySlip;
         [DataMember] public int ShortcutWindow;
@@ -35,7 +35,7 @@ namespace RobotTraceViewer
         private void SetDefaults()
         {
             Time = Speed = Gyro = "auto";
-            GraphClick = ShowPrimary = ShowWhiteLine = ShowCorrected = ShowPlan = ShowError = true;
+            GraphClick = ShowPrimary = ShowWhiteLine = ShowCorrected = ShowHeading = ShowPlan = ShowError = true;
             ShortcutWindow = 15;
             Scale = 1;
             Graphs = new[] {
@@ -99,6 +99,7 @@ namespace RobotTraceViewer
             settings.ShowPrimary = Boolean(fields, "showPrimary", true);
             settings.ShowWhiteLine = Boolean(fields, "showWhiteLine", true);
             settings.ShowCorrected = Boolean(fields, "showCorrected", true);
+            settings.ShowHeading = Boolean(fields, "showHeading", true);
             settings.ShowPlan = Boolean(fields, "showPlan", true);
             settings.ShowError = Boolean(fields, "showError", true);
             settings.Match = Boolean(fields, "ylimMatch", false);

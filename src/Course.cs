@@ -156,13 +156,14 @@ namespace RobotTraceViewer
     {
         private const string RecordedAngleColumn = "imuAngle_Z";
         public readonly SensorTrajectory.Result Sensor;
+        public readonly WhiteLine.HeadingAdjustment Adjustment;
         public readonly double[] Time, Speed, Distance, X, Y;
         public readonly string TimeEquation, SpeedEquation, AngularSource, CorrectionInfo;
         public readonly bool UsesRecordedAngle;
         private const string CorrectedX = "xCorrected", CorrectedY = "yCorrected";
 
         private Course(double[] time, double[] speed, double[] distance, double[] x, double[] y,
-            string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle, string correctionInfo, SensorTrajectory.Result sensor)
+            string timeEquation, string speedEquation, string gyroEquation, bool usesRecordedAngle, string correctionInfo, SensorTrajectory.Result sensor, WhiteLine.HeadingAdjustment adjustment)
         {
             Time = time; Speed = speed; Distance = distance; X = x; Y = y;
             TimeEquation = timeEquation;
@@ -170,6 +171,7 @@ namespace RobotTraceViewer
             UsesRecordedAngle = usesRecordedAngle;
             CorrectionInfo = correctionInfo;
             Sensor = sensor;
+            Adjustment = adjustment;
             AngularSource = usesRecordedAngle ? RecordedAngleColumn : gyroEquation;
         }
 
@@ -210,7 +212,7 @@ namespace RobotTraceViewer
             return string.IsNullOrWhiteSpace(equation) || string.Equals(equation.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees, bool allowCorrected = true)
+        public static Course Build(LogData log, ViewerSettings settings, double rotationDegrees, bool allowCorrected = true, bool allowHeading = true)
         {
             string gyroEquation = IsAuto(settings.Gyro) ? "gyroVal_Z" : settings.Gyro;
             bool diff = settings.Diff, radians = settings.Radians;
@@ -266,6 +268,8 @@ namespace RobotTraceViewer
             }
             string correctionInfo = null;
             SensorTrajectory.Result sensor = null;
+            bool stored = allowCorrected && settings.ShowCorrected && HasStoredCorrection(log);
+            var adjustment = allowHeading && !stored ? new WhiteLine.HeadingAdjustment(log) : null;
             if (allowCorrected && settings.ShowCorrected && HasCorrected(log))
             {
                 if (HasStoredCorrection(log))
@@ -281,7 +285,6 @@ namespace RobotTraceViewer
                     }
                     if (sensor != null)
                     {
-                        Rotate(sensor.X, sensor.Y, rotation, x, y);
                         correctionInfo = sensor.Clock.Description;
                     }
                     else
@@ -289,7 +292,13 @@ namespace RobotTraceViewer
                             WheelTrajectory.Integrate(log, rotation, x, y);
                 }
             }
-            return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null, correctionInfo, sensor);
+            if (settings.ShowHeading && adjustment != null)
+            {
+                if (sensor == null) adjustment.Apply(x, y, null);
+                else adjustment.Apply(sensor.X, sensor.Y, sensor.Heading);
+            }
+            if (sensor != null) Rotate(sensor.X, sensor.Y, rotation, x, y);
+            return new Course(time, speed, distance, x, y, timeEquation, speedEquation, gyroEquation, angle != null, correctionInfo, sensor, adjustment);
         }
 
         public static double[] ReadTime(LogData log, string expression, out string applied)
